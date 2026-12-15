@@ -1,0 +1,36 @@
+# Central GameVerse auditor configuration (validated by validate-config.py)
+version: 1
+project: GameVerse
+repository: mehedi42x/Gameverse
+cpp_standard: c++20
+build_system: cmake
+cmake_source_dir: native
+compilation_database: native/build/compile_commands.json
+database_path: audit/reports/audit.db
+report_dir: audit/reports/latest
+baseline: audit/baselines/baseline-manifest.json
+analyzers:
+  - secret_scan
+  - custom_cpp
+  - cmake_rules
+  - workflow_rules
+  - wasm_policy
+  - codeql
+  - cppcheck
+  - clang_tidy
+  - clang_analyzer
+  - gitleaks
+  - osv_scanner
+  - trivy
+modes:
+  - incremental
+  - standard
+  - full
+  - deep
+  - release
+fuzz_pr_seconds: 60
+fuzz_nightly_seconds: 600
+fuzz_weekly_seconds: 3600
+benchmark_regression_tolerance_percent: 10
+max_report_bytes: 20000000
+max_findings: 10000
