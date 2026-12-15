@@ -5,6 +5,7 @@ Run: python3 audit/tests/test_audit_source.py
  or: python3 -m unittest audit.tests.test_audit_source (from repo root,
      audit/tests has no __init__.py, so the direct path form is canonical)
 """
+import hashlib
 import importlib.util
 import io
 import json
@@ -384,6 +385,305 @@ class TestCli(unittest.TestCase):
             self.assertEqual(report["verdict"], "INCOMPLETE")
             self.assertTrue((out / "report.md").exists())
             self.assertTrue((out / "report.sarif").exists())
+
+
+def _load_script(name, filename):
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "audit/scripts" / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+PROJECTS = ROOT / "audit/tests/projects"
+
+
+class TestHmacCallback(unittest.TestCase):
+    def _report(self):
+        return A.build_report("job-hmac", "", {"status": "extracted",
+                                               "rejected": [], "error": ""},
+                              [], [])
+
+    def test_sign_verify_tamper_and_stale(self):
+        body = b'{"job_id":"job-hmac"}'
+        headers = A.sign_callback("s3cr3t", body, timestamp=1_700_000_000,
+                                  nonce="abc123")
+        self.assertEqual(headers["x-auditor-timestamp"], "1700000000")
+        self.assertTrue(headers["x-auditor-signature"].startswith("sha256="))
+        self.assertTrue(A.verify_callback_signature(
+            "s3cr3t", "1700000000", "abc123", body,
+            headers["x-auditor-signature"], now=1_700_000_100))
+        # tampered body / wrong secret / stale timestamp all rejected
+        self.assertFalse(A.verify_callback_signature(
+            "s3cr3t", "1700000000", "abc123", body + b"x",
+            headers["x-auditor-signature"], now=1_700_000_100))
+        self.assertFalse(A.verify_callback_signature(
+            "wrong", "1700000000", "abc123", body,
+            headers["x-auditor-signature"], now=1_700_000_100))
+        self.assertFalse(A.verify_callback_signature(
+            "s3cr3t", "1700000000", "abc123", body,
+            headers["x-auditor-signature"], now=1_700_001_000))
+
+    def test_post_callback_sends_hmac_headers(self):
+        opener = FakeOpener(FakeResponse(b"{}", status=200))
+        result = A.post_callback("https://example.com/cb", "s3cr3t",
+                                 self._report(), opener=opener,
+                                 timestamp=1_700_000_000, nonce="n0nce")
+        self.assertEqual(result["status"], "sent")
+        req = opener.requests[0]
+        self.assertEqual(req.get_header("X-auditor-timestamp"), "1700000000")
+        self.assertEqual(req.get_header("X-auditor-nonce"), "n0nce")
+        self.assertTrue(A.verify_callback_signature(
+            "s3cr3t", "1700000000", "n0nce", req.data,
+            req.get_header("X-auditor-signature"), now=1_700_000_050))
+
+
+class TestOptionalToolsAndExport(unittest.TestCase):
+    def test_optional_skipped_does_not_block_pass(self):
+        tools = [{"name": n, "status": "completed", "required": True}
+                 for n in A.EXPECTED_TOOLS if n not in A.OPTIONAL_TOOLS]
+        tools += [{"name": n, "status": "skipped", "required": False}
+                  for n in A.OPTIONAL_TOOLS]
+        self.assertEqual(A.verdict_for([], tools), "PASS")
+        # but a completed optional tool's blocking finding still fails
+        high = [A.make_finding("codeql", "R", "x", "high", "security", "a.cpp")]
+        self.assertEqual(A.verdict_for(high, tools), "FAIL")
+
+    def test_export_findings_redacts_and_gate_collects(self):
+        with tempfile.TemporaryDirectory() as d:
+            tools_dir, export = Path(d) / "tools", Path(d) / "export"
+            A.record_tool(tools_dir, "gitleaks", "completed", 1)
+            (tools_dir / "gitleaks.json").write_text(json.dumps([{
+                "RuleID": "generic", "Description": "key", "File": "c.txt",
+                "StartLine": 1, "Secret": "RAWSECRETVALUE"}]))
+            (tools_dir / "apt-versions-malware-secret.txt").write_text(
+                "yara=4.5.0\n")
+            exported = A.export_findings(tools_dir, export)
+            self.assertIn("gitleaks.findings.json", exported)
+            self.assertIn("apt-versions-malware-secret.txt", exported)
+            blob = "".join(f.read_text() for f in export.iterdir())
+            self.assertNotIn("RAWSECRETVALUE", blob)
+            self.assertFalse((export / "gitleaks.json").exists())
+            tools, findings = A.collect_tools(export)
+            gitleaks = [t for t in tools if t["name"] == "gitleaks"][0]
+            self.assertEqual(gitleaks["status"], "completed")
+            self.assertEqual(len(findings), 1)
+            codeql = [t for t in tools if t["name"] == "codeql"][0]
+            self.assertEqual((codeql["status"], codeql["required"]),
+                             ("skipped", False))
+
+    def test_parse_sarif(self):
+        sarif = json.dumps({"runs": [{
+            "tool": {"driver": {"rules": [{
+                "id": "cpp/overflow", "shortDescription": {"text": "Overflow"},
+                "properties": {"security-severity": "9.1"}}]}},
+            "results": [{"ruleId": "cpp/overflow", "level": "error",
+                         "message": {"text": "overflow here"},
+                         "locations": [{"physicalLocation": {
+                             "artifactLocation": {"uri": "src/main.cpp"},
+                             "region": {"startLine": 9}}}]}]}]})
+        got = A.parse_sarif_json(sarif)
+        self.assertEqual(got[0]["severity"], "critical")  # CVSS >= 9
+        self.assertEqual(got[0]["file_path"], "src/main.cpp")
+
+
+class TestProjectFixtures(unittest.TestCase):
+    def test_clean_vulnerable_secret_fixtures(self):
+        clean = A.scan_builtin(PROJECTS / "clean")
+        self.assertEqual([f for f in clean
+                          if A.SEV_INT[f["severity"]] >= A.SEV_INT["high"]],
+                         [])
+        rules = {f["rule_id"] for f in A.scan_builtin(PROJECTS / "vulnerable")}
+        self.assertTrue({"GV-CPP-001", "GV-CPP-002", "GV-CMAKE-002"} <= rules)
+        secret = A.scan_builtin(PROJECTS / "secret")
+        self.assertIn("GV-SECRET-004", {f["rule_id"] for f in secret})
+        self.assertNotIn("fake-test-credential", json.dumps(secret))
+
+    def test_eicar_fixture_is_txt_only(self):
+        eicar = PROJECTS / "eicar/eicar.txt"
+        self.assertIn("EICAR-STANDARD-ANTIVIRUS-TEST-FILE",
+                      eicar.read_text())
+        others = [p for p in PROJECTS.rglob("*") if p.is_file()
+                  and p != eicar
+                  and "EICAR-STANDARD" in p.read_text(errors="ignore")
+                  and p.name != "README.md"]
+        self.assertEqual(others, [])
+
+    def test_archive_fixture_manifest(self):
+        manifest = json.loads(
+            (PROJECTS / "archive/manifest.json").read_text())
+        for case in manifest["cases"]:
+            with tempfile.TemporaryDirectory() as d:
+                arc, out = Path(d) / "a.zip", Path(d) / "out"
+                members = {}
+                for name in case["members"]:
+                    if case.get("symlink"):
+                        members[name] = (b"/etc/passwd", 0o120777 << 16)
+                    elif case.get("exec_bit"):
+                        members[name] = (b"x", 0o100755 << 16)
+                    else:
+                        members[name] = b"x"
+                make_zip(arc, members)
+                meta = A.safe_extract(arc, out)
+                self.assertEqual(meta["status"], case["expected"],
+                                 case["name"])
+
+
+class TestRuntimeChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.R = _load_script("runtime_checks", "runtime-checks.py")
+
+    def test_wasm_inspect_valid_and_invalid(self):
+        # Minimal module: magic+version, import section env.system func.
+        def leb(n):
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out.append(b | (0x80 if n else 0))
+                if not n:
+                    return bytes(out)
+        imp = leb(1) + leb(3) + b"env" + leb(6) + b"system" + b"\x00\x00"
+        module = b"\x00asm\x01\x00\x00\x00" + b"\x02" + leb(len(imp)) + imp
+        info = self.R.inspect_wasm_bytes(module)
+        self.assertTrue(info["valid"], info)
+        self.assertEqual(info["imports"][0]["name"], "system")
+        self.assertFalse(self.R.inspect_wasm_bytes(b"not wasm")["valid"])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "game.wasm").write_bytes(module)
+            status, _, findings, _ = self.R.wasm_inspect(d)
+            self.assertEqual(status, "completed")
+            self.assertEqual(findings[0]["rule_id"], "GV-WASM-002")
+        status, _, _, _ = self.R.wasm_inspect(PROJECTS / "clean")
+        self.assertEqual(status, "skipped")  # no wasm files
+
+    def test_sanitizer_compile_and_auditor_harness(self):
+        if not self.R.find_compiler():
+            self.skipTest("no C++ compiler on this machine")
+        status, reason, findings, details = \
+            self.R.sanitizer_compile(PROJECTS / "clean")
+        self.assertEqual(status, "completed", reason)
+        self.assertEqual(details["files_checked"], 1)
+        h_status, h_reason, _ = self.R.run_auditor_harness()
+        self.assertEqual(h_status, "completed", h_reason)
+
+
+class TestSbomLicenseAndBenchmark(unittest.TestCase):
+    def test_sbom_clean_fixture(self):
+        S = _load_script("sbom_license", "sbom-license.py")
+        result = S.run(PROJECTS / "clean")
+        names = {c["name"] for c in result["components"]}
+        self.assertIn("left-pad-fixture", names)
+        self.assertEqual(result["project_licenses"][0]["license"], "MIT")
+        self.assertEqual(result["sbom"]["bomFormat"], "CycloneDX")
+        self.assertEqual(S.detect_license("Apache License Version 2.0"),
+                         "Apache-2.0")
+        self.assertEqual(S.detect_license(""), "unknown")
+
+    def test_manifest_parsers(self):
+        S = _load_script("sbom_license2", "sbom-license.py")
+        self.assertEqual(S.parse_requirements("flask==3.0\n# c\n", "r")[0]
+                         ["version"], "3.0")
+        self.assertEqual(S.parse_go_mod(
+            "module x\nrequire github.com/a/b v1.2.3\n", "go.mod")[0]
+            ["name"], "github.com/a/b")
+        cmake = S.parse_cmake_fetchcontent(
+            "FetchContent_Declare(foo URL https://example.com/foo.zip)",
+            "CMakeLists.txt")
+        self.assertIn("unpinned_url", cmake[0])
+
+    def test_benchmark_smoke(self):
+        B = _load_script("benchmark", "benchmark.py")
+        result = B.run_benchmark(PROJECTS / "clean", iterations=2)
+        self.assertIn("scan_builtin", result["results"])
+        self.assertGreaterEqual(
+            result["results"]["sbom_license"]["components"], 1)
+
+
+class TestWorkflowShape(unittest.TestCase):
+    def test_split_jobs_codeql_off_and_secret_isolation(self):
+        text = (ROOT / "audit/workflows/audit-source.yml").read_text()
+        for job in ("validate", "malware-secret", "dependency", "static",
+                    "build-wasm", "runtime", "codeql", "gate",
+                    "report-callback"):
+            self.assertIn(f"\n  {job}:", text)
+        self.assertIn("enable_codeql", text)
+        self.assertIn("default: false", text)
+        self.assertIn("github/codeql-action/init@v3", text)
+        self.assertIn("actions/checkout@v4", text)
+        self.assertIn("TODO: pin", text)  # SHA-pin TODO is explicit
+        self.assertNotIn("pull_request_target", text)
+        # Secret referenced exactly once, inside report-callback.
+        self.assertEqual(text.count("secrets.AUDITOR_CALLBACK_SECRET"), 1)
+        self.assertGreater(text.index("secrets.AUDITOR_CALLBACK_SECRET"),
+                           text.index("\n  report-callback:"))
+
+
+class TestSourceSha256AndDispatchIds(unittest.TestCase):
+    def _zip_bytes(self, d):
+        arc = Path(d) / "src.zip"
+        make_zip(arc, {"main.cpp": b"int main(){}"})
+        return arc.read_bytes()
+
+    def test_sha256_match_extracts_mismatch_extracts_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            body = self._zip_bytes(d)
+            digest = hashlib.sha256(body).hexdigest()
+            meta = A.download_and_extract(
+                "https://example.com/src.zip", Path(d) / "a1",
+                Path(d) / "out1", expected_sha256=digest.upper(),
+                opener=FakeOpener(FakeResponse(body)))
+            self.assertEqual(meta["status"], "extracted")
+            self.assertTrue(meta["sha256_verified"])
+            self.assertTrue((Path(d) / "out1/main.cpp").exists())
+            meta = A.download_and_extract(
+                "https://example.com/src.zip", Path(d) / "a2",
+                Path(d) / "out2", expected_sha256="0" * 64,
+                opener=FakeOpener(FakeResponse(body)))
+            self.assertEqual(meta["status"], "failed")
+            self.assertIn("source_sha256 mismatch", meta["error"])
+            self.assertFalse(meta["sha256_verified"])
+            self.assertEqual(list((Path(d) / "out2").iterdir()), [])
+            # invalid format and legacy no-hash path
+            meta = A.download_and_extract(
+                "https://example.com/src.zip", Path(d) / "a3",
+                Path(d) / "out3", expected_sha256="not-hex",
+                opener=FakeOpener(FakeResponse(body)))
+            self.assertEqual(meta["status"], "failed")
+            self.assertIn("64 hex", meta["error"])
+            meta = A.download_and_extract(
+                "https://example.com/src.zip", Path(d) / "a4",
+                Path(d) / "out4", opener=FakeOpener(FakeResponse(body)))
+            self.assertEqual(meta["status"], "extracted")
+            self.assertFalse(meta["sha256_verified"])  # legacy: unverified
+
+    def test_report_and_callback_echo_dispatch_ids(self):
+        report = A.build_report(
+            "job-9", "https://example.com/src.zip?sig=SECRET",
+            {"status": "extracted", "rejected": [], "error": "",
+             "archive_sha256": "a" * 64, "expected_sha256": "a" * 64,
+             "sha256_verified": True},
+            [], [], submission_id="sub-1",
+            source_object_key="submissions/sub-1/source.zip",
+            policy_version="policy-v3")
+        self.assertEqual(report["audit_job_id"], "job-9")
+        self.assertEqual(report["submission_id"], "sub-1")
+        self.assertTrue(report["archive"]["sha256_verified"])
+        payload = A.callback_payload(report)
+        self.assertEqual(payload["source_object_key"],
+                         "submissions/sub-1/source.zip")
+        self.assertEqual(payload["policy_version"], "policy-v3")
+        self.assertNotIn("SECRET", json.dumps(report))
+
+    def test_workflow_dispatch_inputs_and_legacy_compat(self):
+        text = (ROOT / "audit/workflows/audit-source.yml").read_text()
+        for name in ("submission_id", "audit_job_id", "source_object_key",
+                     "source_sha256", "policy_version",
+                     "source_url", "job_id"):
+            self.assertIn(f"      {name}:", text)
+        self.assertIn("inputs.audit_job_id || inputs.job_id", text)
+        self.assertIn("--expected-sha256", text)
 
 
 if __name__ == "__main__":
