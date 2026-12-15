@@ -1,0 +1,22 @@
+name: Audit Toolchain
+on:
+  schedule:
+    - cron: "53 5 * * 3"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  toolchain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang-tidy cppcheck clang-tools
+      - name: Record tool versions (pinning review input)
+        run: |
+          clang-tidy --version; cppcheck --version; clang++ --version; cmake --version
+          cat audit/config/tool-versions.yml
+      - run: python3 audit/scripts/validate-config.py .

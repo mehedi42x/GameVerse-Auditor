@@ -1,0 +1,29 @@
+name: Audit Report
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Validate audit config
+        run: python3 audit/scripts/validate-config.py .
+      - name: Auditor self-tests
+        run: python3 audit/tests/test_auditor.py
+      - name: Run auditor (built-in scanners + gates)
+        run: python3 audit/scripts/run-audit.py --mode standard
+      - name: Upload audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-reports-standard
+          path: audit/reports/
+          retention-days: 90

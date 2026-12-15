@@ -1,0 +1,82 @@
+name: Audit Full
+on:
+  workflow_dispatch:
+    inputs:
+      audit_mode:
+        type: choice
+        options: [standard, full, deep, release]
+        default: full
+      include_fuzzing:
+        type: boolean
+        default: false
+      include_performance:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Validate audit config
+        run: python3 audit/scripts/validate-config.py .
+      - name: Auditor self-tests
+        run: python3 audit/tests/test_auditor.py
+      - name: Run auditor (built-in scanners + gates)
+        run: python3 audit/scripts/run-audit.py --mode full
+      - name: Upload audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-reports-full
+          path: audit/reports/
+          retention-days: 90
+  cpp-static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install analyzers
+        run: sudo apt-get update && sudo apt-get install -y clang-tidy cppcheck clang-tools ninja-build
+      - name: Compilation database (real CMake build)
+        run: |
+          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build native/build -j
+          test -f native/build/compile_commands.json
+      - name: Cppcheck (error gate)
+        run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++20 --project=native/build/compile_commands.json
+      - name: Clang-Tidy
+        run: clang-tidy -p native/build native/engine/src/engine.cpp
+      - name: Native tests
+        run: ctest --test-dir native/build --output-on-failure
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: ASan+UBSan build and test
+        run: |
+          cmake -S native -B native/build-sec -DCMAKE_BUILD_TYPE=Debug -DGV_SANITIZERS=ON
+          cmake --build native/build-sec -j
+          ctest --test-dir native/build-sec --output-on-failure
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm install
+      - name: npm audit (high+ gate)
+        run: npm audit --audit-level=high
+      - name: SBOM
+        run: python3 audit/scripts/generate-sbom.py . > sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with: { name: sbom, path: sbom.cdx.json, retention-days: 90 }
