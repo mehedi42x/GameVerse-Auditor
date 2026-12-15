@@ -1,0 +1,452 @@
+# GameVerse source auditor — SEPARATE REPO workflow.
+#
+# This file lives in the main repo at audit/workflows/audit-source.yml only
+# as source. It must be uploaded to mehedi42x/GameVerse-Auditor as
+# .github/workflows/audit-source.yml (with audit/scripts/audit-source.py,
+# and optionally audit/scripts/run-audit.py + audit_lib.py and
+# audit/yara/rules/gameverse.yar, preserving those paths).
+# Do NOT copy it into the main repo's .github/workflows/: it downloads and
+# builds untrusted developer source, so it runs in a repo whose only secret
+# is AUDITOR_CALLBACK_SECRET and whose token is contents:read.
+# See docs/AUDITOR_FLOW.md.
+name: Audit Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "HTTPS URL of the developer source archive (.zip/.tar/.tar.gz, max 50 MB)"
+        required: true
+        type: string
+      job_id:
+        description: "GameVerse audit job id (echoed in report + callback)"
+        required: true
+        type: string
+      callback_url:
+        description: "HTTPS URL to POST report.json to (empty = artifact only)"
+        required: false
+        default: ""
+        type: string
+
+# Least privilege: read this (auditor) repo only. No write, no packages,
+# no id-token. The callback secret is injected only into the callback step.
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-source-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate audit script and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/extract-meta.json"
+          } >> "$GITHUB_ENV"
+
+      # Inputs go through env:, never inline ${{ }} in run:, and the URL is
+      # never echoed (it may be a signed URL). audit-source.py enforces
+      # https-only (incl. redirects), 50 MB cap, and rejects traversal /
+      # symlink / executable archive members before extracting anything.
+      - name: Download and safely extract source archive
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          python3 "$AUDIT_SCRIPT" download-extract \
+            --url "$SOURCE_URL" \
+            --archive "$RUNNER_TEMP/audit-work/source-archive" \
+            --dest "$SRC_DIR" --meta "$EXTRACT_META"
+
+      - name: Install apt tools (cppcheck, clang-tidy, clamav, yara, cmake)
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cppcheck clang-tidy clamav clamav-freshclam yara \
+            cmake ninja-build build-essential
+
+      - name: Update ClamAV signatures
+        continue-on-error: true
+        timeout-minutes: 10
+        run: sudo freshclam --quiet
+
+      # Pinned release binaries, checksum-verified against the release
+      # checksums file. If a pin is wrong/unavailable the install step
+      # fails visibly and the tool is recorded skipped — never a fake pass.
+      # Review/update pins regularly (docs/AUDITOR_FLOW.md).
+      - name: Install gitleaks (pinned)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITLEAKS_VERSION: "8.24.3"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -fsSL -o gitleaks.tar.gz "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o gitleaks_checksums.txt "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks_checksums.txt \
+            | sed "s|gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz|gitleaks.tar.gz|" \
+            | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+
+      - name: Install osv-scanner (pinned)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          OSV_VERSION: "2.2.3"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}"
+          curl -fsSL -o osv-scanner "${base}/osv-scanner_linux_amd64"
+          curl -fsSL -o osv_SHA256SUMS "${base}/osv-scanner_SHA256SUMS"
+          grep "osv-scanner_linux_amd64" osv_SHA256SUMS \
+            | sed "s|osv-scanner_linux_amd64|osv-scanner|" | sha256sum -c -
+          sudo install -m 0755 osv-scanner /usr/local/bin/osv-scanner
+
+      - name: Install trivy (pinned)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          TRIVY_VERSION: "0.65.0"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          curl -fsSL -o trivy.tar.gz "${base}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o trivy_checksums.txt "${base}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt \
+            | sed "s|trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz|trivy.tar.gz|" \
+            | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+
+      # Every scanner step below: continue-on-error, records an honest
+      # completed/skipped/failed status via record-tool, and exits 0 so the
+      # report is always generated. Exit codes that mean "findings" (not
+      # tool failure) are accepted per tool and noted in the status reason.
+      - name: Custom scanner (run-audit.py if present, else built-in rules)
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if [ -f audit/scripts/run-audit.py ] && [ -f audit/scripts/audit_lib.py ]; then
+            timeout 600 python3 audit/scripts/run-audit.py --root "$SRC_DIR" \
+              --mode standard --out "$TOOLS_DIR/custom-out" --no-db \
+              > "$TOOLS_DIR/custom.log" 2>&1
+            rc=$?
+            if [ -f "$TOOLS_DIR/custom-out/report.json" ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; }; then
+              cp "$TOOLS_DIR/custom-out/report.json" "$TOOLS_DIR/custom.json"
+              python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+                --name custom --status completed --exit-code "$rc" \
+                --reason "run-audit.py (exit 1 = blocking findings, not tool failure)"
+            else
+              python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+                --name custom --status failed --exit-code "$rc" \
+                --reason "run-audit.py produced no report.json"
+            fi
+          else
+            timeout 300 python3 "$AUDIT_SCRIPT" scan-builtin \
+              --root "$SRC_DIR" --out "$TOOLS_DIR/custom.json"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name custom --status "$st" --exit-code "$rc" \
+              --reason "built-in rules (run-audit.py not in auditor repo)"
+          fi
+          exit 0
+
+      - name: cppcheck
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v cppcheck >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name cppcheck --status skipped \
+              --reason "cppcheck not installed (apt install failed)"
+            exit 0
+          fi
+          count=$(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \
+            -o -name '*.c' -o -name '*.hpp' -o -name '*.h' \) -type f | wc -l)
+          if [ "$count" -eq 0 ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name cppcheck --status skipped --reason "no C/C++ sources"
+            exit 0
+          fi
+          timeout 600 cppcheck --enable=warning,performance,portability \
+            --std=c++20 --suppress=missingIncludeSystem --suppress=missingInclude \
+            --xml --xml-version=2 --output-file="$TOOLS_DIR/cppcheck.xml" \
+            "$SRC_DIR" > "$TOOLS_DIR/cppcheck.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] && [ -f "$TOOLS_DIR/cppcheck.xml" ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name cppcheck --status "$st" --exit-code "$rc" \
+            --version "$(cppcheck --version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: clang-tidy
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v clang-tidy >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name clang-tidy --status skipped \
+              --reason "clang-tidy not installed (apt install failed)"
+            exit 0
+          fi
+          mapfile -t files < <(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' \
+            -o -name '*.cxx' -o -name '*.c' \) -type f | head -100)
+          if [ "${#files[@]}" -eq 0 ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name clang-tidy --status skipped --reason "no C/C++ sources"
+            exit 0
+          fi
+          timeout 600 clang-tidy \
+            --checks='bugprone-*,clang-analyzer-*,performance-*,portability-*' \
+            "${files[@]}" -- -std=c++20 > "$TOOLS_DIR/clang-tidy.txt" 2>&1
+          rc=$?
+          # rc 1 usually means compile errors in untrusted code; parsed
+          # diagnostics are still findings. Other codes = tool failure.
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name clang-tidy --status "$st" --exit-code "$rc" \
+            --reason "no compilation database; rc=1 may be compile errors" \
+            --version "$(clang-tidy --version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: gitleaks
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v gitleaks >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name gitleaks --status skipped \
+              --reason "gitleaks not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 300 gitleaks detect --no-git --source "$SRC_DIR" \
+            --report-format json --report-path "$TOOLS_DIR/gitleaks.json" \
+            --redact > "$TOOLS_DIR/gitleaks.log" 2>&1
+          rc=$?
+          if { [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; }; then
+            st=completed
+            [ -f "$TOOLS_DIR/gitleaks.json" ] || echo '[]' > "$TOOLS_DIR/gitleaks.json"
+          else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name gitleaks --status "$st" --exit-code "$rc" \
+            --reason "exit 1 = leaks found" \
+            --version "$(gitleaks version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: osv-scanner
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v osv-scanner >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name osv-scanner --status skipped \
+              --reason "osv-scanner not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 300 osv-scanner scan source --recursive "$SRC_DIR" \
+            --format json > "$TOOLS_DIR/osv-scanner.json" \
+            2> "$TOOLS_DIR/osv-scanner.log"
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+            st=completed
+            [ -s "$TOOLS_DIR/osv-scanner.json" ] || echo '{"results":[]}' > "$TOOLS_DIR/osv-scanner.json"
+            reason="exit 1 = vulnerabilities found"
+          elif [ "$rc" -eq 128 ]; then
+            st=skipped; reason="no dependency manifests found (osv exit 128)"
+          else st=failed; reason="osv-scanner error"; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name osv-scanner --status "$st" --exit-code "$rc" \
+            --reason "$reason" \
+            --version "$(osv-scanner --version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: trivy
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v trivy >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name trivy --status skipped \
+              --reason "trivy not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 600 trivy fs --scanners vuln,secret,misconfig \
+            --format json --output "$TOOLS_DIR/trivy.json" \
+            --exit-code 0 --no-progress --timeout 10m "$SRC_DIR" \
+            > "$TOOLS_DIR/trivy.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] && [ -f "$TOOLS_DIR/trivy.json" ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name trivy --status "$st" --exit-code "$rc" \
+            --version "$(trivy --version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: clamav
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v clamscan >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name clamav --status skipped \
+              --reason "clamav not installed (apt install failed)"
+            exit 0
+          fi
+          timeout 600 clamscan --recursive --infected --no-summary \
+            "$SRC_DIR" > "$TOOLS_DIR/clamav.txt" 2> "$TOOLS_DIR/clamav.log"
+          rc=$?
+          # clamscan: 0 clean, 1 infected, 2 error (e.g. no signature DB).
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name clamav --status "$st" --exit-code "$rc" \
+            --reason "exit 1 = infected; exit 2 = error (check freshclam)" \
+            --version "$(clamscan --version 2>/dev/null | head -1)"
+          exit 0
+
+      - name: yara
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v yara >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name yara --status skipped \
+              --reason "yara not installed (apt install failed)"
+            exit 0
+          fi
+          if [ -f audit/yara/rules/gameverse.yar ]; then
+            rules="$PWD/audit/yara/rules/gameverse.yar"
+          else
+            rules="$TOOLS_DIR/fallback.yar"
+            python3 "$AUDIT_SCRIPT" write-yara-rules --out "$rules"
+          fi
+          timeout 300 yara --recursive --no-warnings "$rules" "$SRC_DIR" \
+            > "$TOOLS_DIR/yara.txt" 2> "$TOOLS_DIR/yara.log"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name yara --status "$st" --exit-code "$rc" \
+            --reason "heuristic matches only, not proof of malice" \
+            --version "$(yara --version 2>/dev/null | head -1)"
+          exit 0
+
+      # Building runs untrusted CMake/compiler code on this ephemeral
+      # runner. That is why this workflow lives in a separate repo with
+      # contents:read and the callback secret is only injected later.
+      # Built binaries and tests are NEVER executed.
+      - name: Build C++ if CMakeLists.txt present (never run binaries/tests)
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set +e
+          cmakelists=$(find "$SRC_DIR" -maxdepth 3 -name CMakeLists.txt -type f | head -1)
+          if [ -z "$cmakelists" ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name build --status skipped --reason "no CMakeLists.txt found"
+            exit 0
+          fi
+          if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+              --name build --status skipped \
+              --reason "cmake/ninja not installed (apt install failed)"
+            exit 0
+          fi
+          src_root=$(dirname "$cmakelists")
+          timeout 300 cmake -S "$src_root" -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release > "$TOOLS_DIR/build.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            timeout 900 cmake --build "$BUILD_DIR" -j 2 >> "$TOOLS_DIR/build.log" 2>&1
+            rc=$?
+          fi
+          if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" \
+            --name build --status "$st" --exit-code "$rc" \
+            --reason "cmake+ninja configure/build only; binaries/tests not executed"
+          exit 0
+
+      - name: Generate report.json / report.md / report.sarif
+        if: always()
+        timeout-minutes: 5
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          python3 "$AUDIT_SCRIPT" report --job-id "$JOB_ID" \
+            --source-url "$SOURCE_URL" --extract-meta "$EXTRACT_META" \
+            --tools-dir "$TOOLS_DIR" --root "$SRC_DIR" \
+            --out-dir "$REPORT_DIR"
+          cat "$REPORT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Secret is injected ONLY here, after all untrusted code has run.
+      # Empty callback_url or missing secret => honest skip (exit 0).
+      # A failed POST fails this step visibly; the artifact upload below
+      # still runs (if: always()).
+      - name: POST report to callback_url
+        if: always()
+        timeout-minutes: 5
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          AUDITOR_CALLBACK_SECRET: ${{ secrets.AUDITOR_CALLBACK_SECRET }}
+        run: |
+          if [ ! -f "$REPORT_DIR/report.json" ]; then
+            echo "::error::report.json missing; cannot POST callback"
+            exit 1
+          fi
+          python3 "$AUDIT_SCRIPT" callback \
+            --report "$REPORT_DIR/report.json" \
+            --callback-url "$CALLBACK_URL" \
+            --status-out "$REPORT_DIR/callback-status.json"
+
+      # Raw tool outputs are deliberately NOT uploaded: gitleaks/trivy raw
+      # JSON can contain secret values. Report + per-tool status only.
+      - name: Upload audit report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-report
+          path: |
+            ${{ runner.temp }}/audit-work/report/
+            ${{ runner.temp }}/audit-work/tools/*.status.json
+          retention-days: 30
+          if-no-files-found: warn
