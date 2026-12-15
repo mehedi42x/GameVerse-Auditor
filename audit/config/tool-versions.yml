@@ -1,0 +1,134 @@
+# Tool inventory. HONEST: apt versions are resolved by the runner image and
+# recorded per job (apt-versions-<job>.txt artifacts + tool version in the
+# report); they are NOT checksum-pinned. gitleaks/osv-scanner/trivy ARE
+# pinned release binaries, checksum-verified in the workflow. GitHub
+# Actions are major-version pinned; TODO pin to full commit SHAs.
+# Licenses marked verify-* were not re-verified offline; do not redistribute
+# tool binaries until legal review confirms terms (docs/security/TOOLS.md).
+tools:
+  - name: codeql
+    version: "v3 (github/codeql-action, OPTIONAL, enable_codeql=false default)"
+    source_repository: github/codeql-action
+    license: CodeQL terms restrict use - verify before enabling; never redistribute
+    install_method: ci-action
+    checksum: not-pinned
+    update_review: pending
+  - name: cppcheck
+    version: apt-ubuntu-latest
+    source_repository: danmar/cppcheck
+    license: GPL-3.0 (separate process only)
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: clang-tidy
+    version: apt-ubuntu-latest
+    source_repository: llvm/llvm-project
+    license: Apache-2.0 WITH LLVM-exception
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: clang-static-analyzer
+    version: apt-ubuntu-latest
+    source_repository: llvm/llvm-project
+    license: Apache-2.0 WITH LLVM-exception
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: codechecker
+    version: not-installed
+    source_repository: Ericsson/codechecker
+    license: verify-current-license
+    install_method: pip
+    checksum: not-pinned
+    update_review: pending
+  - name: gitleaks
+    version: "8.24.3"
+    source_repository: gitleaks/gitleaks
+    license: verify-current-license
+    install_method: pinned-release-binary
+    checksum: verified-against-release-checksums-in-workflow
+    update_review: pending
+  - name: osv-scanner
+    version: "2.2.3"
+    source_repository: google/osv-scanner
+    license: verify-current-license
+    install_method: pinned-release-binary
+    checksum: verified-against-release-checksums-in-workflow
+    update_review: pending
+  - name: trivy
+    version: "0.65.0"
+    source_repository: aquasecurity/trivy
+    license: verify-current-license
+    install_method: pinned-release-binary
+    checksum: verified-against-release-checksums-in-workflow
+    update_review: pending
+  - name: clamav
+    version: apt-ubuntu-latest
+    source_repository: Cisco-Talos/clamav
+    license: verify-current-license
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: yara
+    version: apt-ubuntu-latest
+    source_repository: VirusTotal/yara
+    license: verify-current-license
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: libfuzzer
+    version: clang-apt
+    source_repository: llvm/llvm-project
+    license: Apache-2.0 WITH LLVM-exception
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: actions/checkout
+    version: v4  # TODO: pin to full commit SHA
+    source_repository: actions/checkout
+    license: MIT
+    install_method: ci-action
+    checksum: not-pinned-sha
+    update_review: pending
+  - name: actions/setup-python
+    version: v5  # TODO: pin to full commit SHA; python 3.12
+    source_repository: actions/setup-python
+    license: MIT
+    install_method: ci-action
+    checksum: not-pinned-sha
+    update_review: pending
+  - name: actions/upload-artifact+download-artifact
+    version: v4  # TODO: pin to full commit SHA
+    source_repository: actions/upload-artifact
+    license: MIT
+    install_method: ci-action
+    checksum: not-pinned-sha
+    update_review: pending
+  - name: cmake+ninja+build-essential
+    version: apt-ubuntu-latest
+    source_repository: Kitware/CMake
+    license: BSD-3-Clause (cmake); Apache-2.0 (ninja)
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: clang+g++
+    version: apt-ubuntu-latest
+    source_repository: llvm/llvm-project
+    license: Apache-2.0 WITH LLVM-exception (clang); GPL-3.0 (gcc, separate process)
+    install_method: apt
+    checksum: not-pinned
+    update_review: pending
+  - name: emscripten
+    version: not-installed-optional
+    source_repository: emscripten-core/emscripten
+    license: MIT / Apache-2.0 WITH LLVM-exception - verify
+    install_method: not-installed
+    checksum: not-pinned
+    update_review: pending
+  - name: gv-runtime-checks+sbom-license+benchmark
+    version: in-repo-stdlib
+    source_repository: GameVerse auditor scripts
+    license: project-owned
+    install_method: in-repo
+    checksum: n/a
+    update_review: n/a
