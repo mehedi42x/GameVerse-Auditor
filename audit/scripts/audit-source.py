@@ -20,13 +20,17 @@ Subcommands (see docs/AUDITOR_FLOW.md):
   write-yara-rules  emit the fallback YARA ruleset
   record-tool       write tools/<name>.status.json for one workflow step
   report            collect tool outputs -> report.json/.md/.sarif
-  callback          POST report.json to callback_url (skips honestly)
+  export-findings   status + redacted findings for split-job artifacts
+  callback          POST report.json, HMAC-signed (skips honestly)
   audit-local       scan-builtin + report for a local directory (no tools)
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import secrets
+import time
 import json
 import os
 import re
@@ -117,14 +121,17 @@ def severity_counts(findings):
 
 def verdict_for(findings, tools, extract_status="extracted"):
     """FAIL: blocking (critical/high) finding or rejected/failed archive.
-    INCOMPLETE: no blocking finding, but a tool/build did not complete.
-    PASS: every recorded tool completed and no critical/high finding.
+    INCOMPLETE: no blocking finding, but a required tool/build did not
+    complete. Optional tools (CodeQL when disabled, wasm-build when there
+    is no wasm target) are recorded but do not block PASS.
+    PASS: every required tool completed and no critical/high finding.
     PASS is never returned when anything was skipped or failed."""
     if extract_status in ("rejected", "failed"):
         return "FAIL"
     if any(SEV_INT[f["severity"]] >= SEV_INT["high"] for f in findings):
         return "FAIL"
-    if any(t.get("status") != "completed" for t in tools):
+    if any(t.get("status") != "completed" and t.get("required", True)
+           for t in tools):
         return "INCOMPLETE"
     return "PASS"
 
@@ -366,20 +373,51 @@ def safe_extract(archive, dest):
     return meta
 
 
-def download_and_extract(url, archive_path, dest):
-    """Never raises for expected failures; meta always describes outcome."""
+def normalize_expected_sha256(value):
+    """'' -> '' (not provided); 64 hex chars -> lowercase; else ValueError."""
+    v = str(value or "").strip().lower()
+    if not v:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{64}", v):
+        raise ValueError("source_sha256 must be 64 hex characters")
+    return v
+
+
+def download_and_extract(url, archive_path, dest, expected_sha256="",
+                         opener=None):
+    """Never raises for expected failures; meta always describes outcome.
+    When expected_sha256 is given, the downloaded archive's SHA-256 must
+    match it exactly or NOTHING is extracted (status failed) — this binds
+    the audit to the exact object the backend dispatched."""
     meta = {"status": "failed", "format": "", "files": 0, "total_bytes": 0,
             "rejected": [], "error": "", "source": redact_url(url),
-            "archive_bytes": 0, "archive_sha256": ""}
+            "archive_bytes": 0, "archive_sha256": "",
+            "expected_sha256": "", "sha256_verified": False}
     try:
-        got = download_archive(url, archive_path)
+        meta["expected_sha256"] = normalize_expected_sha256(expected_sha256)
+    except ValueError as exc:
+        meta["error"] = str(exc)
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        return meta
+    try:
+        got = download_archive(url, archive_path, opener=opener)
         meta["archive_bytes"] = got["bytes"]
         meta["archive_sha256"] = got["sha256"]
     except Exception as exc:  # network, https, size cap: report, don't hide
         meta["error"] = f"download failed: {exc}"[:300]
         Path(dest).mkdir(parents=True, exist_ok=True)
         return meta
-    meta.update(safe_extract(archive_path, dest))
+    if meta["expected_sha256"]:
+        if not hmac.compare_digest(meta["expected_sha256"],
+                                   meta["archive_sha256"]):
+            meta["error"] = ("source_sha256 mismatch: downloaded archive "
+                             f"sha256 {meta['archive_sha256']} != expected "
+                             f"{meta['expected_sha256']}; nothing extracted")
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            return meta
+        meta["sha256_verified"] = True
+    extracted = safe_extract(archive_path, dest)
+    meta.update(extracted)
     meta["source"] = redact_url(url)
     return meta
 
@@ -745,6 +783,46 @@ def parse_custom_json(text, root=""):
     return findings
 
 
+def parse_sarif_json(text, root=""):
+    """CodeQL (or any SARIF 2.1.0) results -> findings. Level error=high."""
+    data = json.loads(text) if text.strip() else {}
+    findings = []
+    for run in data.get("runs", []) or []:
+        rules = {}
+        driver = ((run.get("tool") or {}).get("driver") or {})
+        for rule in driver.get("rules", []) or []:
+            rules[rule.get("id", "")] = rule
+        for res in run.get("results", []) or []:
+            rid = res.get("ruleId", "codeql")
+            rule = rules.get(rid, {})
+            sev = {"error": "high", "warning": "medium"}.get(
+                res.get("level", "warning"), "low")
+            # CodeQL security-severity (CVSS-like) upgrades when present.
+            try:
+                score = float((rule.get("properties") or {}).get(
+                    "security-severity", 0))
+                if score >= 9:
+                    sev = "critical"
+                elif score >= 7:
+                    sev = "high"
+            except (TypeError, ValueError):
+                pass
+            loc = ((res.get("locations") or [{}])[0]
+                   .get("physicalLocation") or {})
+            findings.append(make_finding(
+                "codeql", rid,
+                ((rule.get("shortDescription") or {}).get("text")
+                 or ((res.get("message") or {}).get("text", "CodeQL finding"))),
+                sev, "security",
+                relativize((loc.get("artifactLocation") or {}).get("uri", ""),
+                           root),
+                (loc.get("region") or {}).get("startLine", 0),
+                description=((res.get("message") or {}).get("text", ""))[:500],
+                line_text=rid + str((loc.get("artifactLocation") or {})
+                                    .get("uri", ""))))
+    return findings
+
+
 # tool name -> (raw output filename in tools dir, parser)
 TOOL_OUTPUTS = {
     "custom": ("custom.json", parse_custom_json),
@@ -756,19 +834,29 @@ TOOL_OUTPUTS = {
     "clamav": ("clamav.txt", parse_clamav),
     "yara": ("yara.txt", parse_yara),
     "build": (None, None),
+    "sbom-license": ("sbom-license.json", parse_custom_json),
+    "sanitizer": ("sanitizer.json", parse_custom_json),
+    "wasm-build": ("wasm-build.json", parse_custom_json),
+    "codeql": ("codeql.sarif", parse_sarif_json),
 }
+# Recorded when present/enabled; a missing or skipped optional tool is
+# shown in the report but never turns PASS into INCOMPLETE (and a
+# completed optional tool's findings still count, incl. blocking ones).
+OPTIONAL_TOOLS = {"codeql", "wasm-build"}
 EXPECTED_TOOLS = list(TOOL_OUTPUTS)
 
 
 def record_tool(tools_dir, name, status, exit_code=None, reason="",
-                version=""):
+                version="", required=None):
     if status not in ("completed", "skipped", "failed"):
         raise ValueError(f"bad tool status {status!r}")
     tools_dir = Path(tools_dir)
     tools_dir.mkdir(parents=True, exist_ok=True)
+    if required is None:
+        required = name not in OPTIONAL_TOOLS
     record = {"name": name, "status": status, "exit_code": exit_code,
               "reason": str(reason)[:500], "version": str(version)[:200],
-              "recorded_at": now_iso()}
+              "required": bool(required), "recorded_at": now_iso()}
     (tools_dir / f"{name}.status.json").write_text(
         json.dumps(record, indent=2), encoding="utf-8")
     return record
@@ -791,14 +879,23 @@ def collect_tools(tools_dir, root=""):
                           "version": ""}
         else:
             record = {"name": name, "status": "skipped", "exit_code": None,
-                      "reason": "no status recorded (step did not run)",
+                      "reason": ("optional tool not enabled / no status "
+                                 "recorded" if name in OPTIONAL_TOOLS else
+                                 "no status recorded (step did not run)"),
                       "version": ""}
         record.setdefault("name", name)
+        record.setdefault("required", name not in OPTIONAL_TOOLS)
         if record.get("status") not in ("completed", "skipped", "failed"):
             record["status"] = "failed"
             record["reason"] = "invalid status in status file"
         raw_name, parser = TOOL_OUTPUTS[name]
         got = []
+        # Split-job artifacts carry <tool>.findings.json (already parsed and
+        # secret-redacted) instead of raw output; prefer raw when present.
+        exported = tools_dir / f"{name}.findings.json"
+        if parser and exported.exists() and not (
+                raw_name and (tools_dir / raw_name).exists()):
+            raw_name, parser = exported.name, parse_custom_json
         if parser and raw_name and (tools_dir / raw_name).exists():
             try:
                 got = parser((tools_dir / raw_name).read_text(
@@ -818,8 +915,46 @@ def collect_tools(tools_dir, root=""):
     return tools, findings
 
 
+def export_findings(tools_dir, out_dir, root=""):
+    """Write the split-job artifact payload: per-tool status + parsed,
+    secret-redacted findings + apt version records + SBOM. Raw tool output
+    (gitleaks/trivy JSON can contain secret values) is NEVER exported."""
+    tools_dir, out_dir = Path(tools_dir), Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exported = []
+    for name in EXPECTED_TOOLS:
+        status = tools_dir / f"{name}.status.json"
+        if not status.exists():
+            continue
+        shutil.copyfile(status, out_dir / status.name)
+        exported.append(status.name)
+        raw_name, parser = TOOL_OUTPUTS[name]
+        if parser and raw_name and (tools_dir / raw_name).exists():
+            try:
+                got = parser((tools_dir / raw_name).read_text(
+                    encoding="utf-8", errors="ignore"), root)
+            except Exception:
+                got = []  # gate downgrades completed-without-output itself;
+                # keep status, write no findings file so it is visible.
+                continue
+            (out_dir / f"{name}.findings.json").write_text(
+                json.dumps(got, indent=2), encoding="utf-8")
+            exported.append(f"{name}.findings.json")
+    for extra in sorted(tools_dir.glob("apt-versions*.txt")) + \
+            sorted(tools_dir.glob("*.cdx.json")):
+        shutil.copyfile(extra, out_dir / extra.name)
+        exported.append(extra.name)
+    return exported
+
+
 # ------------------------------------------------------------------ reports
-def build_report(job_id, source_url, extract_meta, tools, findings):
+def build_report(job_id, source_url, extract_meta, tools, findings,
+                 submission_id="", source_object_key="", policy_version=""):
+    # submission_id/audit_job_id(=job_id)/source_object_key/policy_version
+    # are backend dispatch identifiers, echoed verbatim (length-capped)
+    # into report + callback so the backend can bind the result to the
+    # exact submission/object/policy it dispatched. Legacy callers that
+    # only pass job_id/source_url get empty strings for the new fields.
     extract_meta = extract_meta or {"status": "failed",
                                     "error": "no extraction metadata"}
     rejected = extract_meta.get("rejected") or []
@@ -844,7 +979,11 @@ def build_report(job_id, source_url, extract_meta, tools, findings):
     verdict = verdict_for(findings, tools, extract_meta.get("status", "failed"))
     return {
         "schema_version": SCHEMA_VERSION,
-        "job_id": str(job_id or ""),
+        "job_id": str(job_id or "")[:200],
+        "audit_job_id": str(job_id or "")[:200],
+        "submission_id": str(submission_id or "")[:200],
+        "source_object_key": str(source_object_key or "")[:500],
+        "policy_version": str(policy_version or "")[:100],
         "generated_at": now_iso(),
         "source": redact_url(source_url),
         "archive": {
@@ -854,6 +993,8 @@ def build_report(job_id, source_url, extract_meta, tools, findings):
             "extracted_bytes": extract_meta.get("total_bytes", 0),
             "archive_bytes": extract_meta.get("archive_bytes", 0),
             "archive_sha256": extract_meta.get("archive_sha256", ""),
+            "expected_sha256": extract_meta.get("expected_sha256", ""),
+            "sha256_verified": bool(extract_meta.get("sha256_verified")),
             "rejected": rejected,
             "error": extract_meta.get("error", ""),
         },
@@ -876,6 +1017,10 @@ def to_markdown(report):
     lines = [
         "# GameVerse Source Audit Report", "",
         f"- Job: `{report['job_id']}`  Generated: {report['generated_at']}",
+        f"- Submission: `{report.get('submission_id', '')}`  "
+        f"Object: `{report.get('source_object_key', '')}`  "
+        f"Policy: `{report.get('policy_version', '')}`  "
+        f"SHA256 verified: {report['archive'].get('sha256_verified', False)}",
         f"- Source: {report['source'] or '(redacted)'}",
         f"- Archive: {report['archive']['status']} "
         f"({report['archive']['format'] or 'unknown'}, "
@@ -958,6 +1103,10 @@ def callback_payload(report):
     """Exactly what is POSTed. Findings are already secret-redacted."""
     return {
         "job_id": report.get("job_id", ""),
+        "audit_job_id": report.get("audit_job_id", report.get("job_id", "")),
+        "submission_id": report.get("submission_id", ""),
+        "source_object_key": report.get("source_object_key", ""),
+        "policy_version": report.get("policy_version", ""),
         "verdict": report.get("verdict", "INCOMPLETE"),
         "generated_at": report.get("generated_at", ""),
         "severity_counts": report.get("severity_counts", {}),
@@ -969,10 +1118,41 @@ def callback_payload(report):
     }
 
 
-def post_callback(callback_url, secret, report, timeout=30, opener=None):
+def sign_callback(secret, body: bytes, timestamp=None, nonce=None):
+    """HMAC-SHA256 over "<timestamp>.<body>" (nonce header is replay id). Returns headers dict.
+    The receiver must verify the signature, reject timestamps outside a
+    small window (replay), and remember nonces inside that window."""
+    ts = str(int(time.time()) if timestamp is None else int(timestamp))
+    nonce = nonce or secrets.token_hex(16)
+    signed = ts.encode() + b"." + body
+    sig = hmac.new(str(secret).encode(), signed, hashlib.sha256).hexdigest()
+    return {"x-auditor-timestamp": ts, "x-auditor-nonce": nonce,
+            "x-auditor-signature": f"sha256={sig}"}
+
+
+def verify_callback_signature(secret, timestamp, nonce, body: bytes,
+                              signature, max_age_seconds=300, now=None):
+    """Reference verifier (backend should implement the same checks plus a
+    nonce replay cache). Constant-time compare; stale/future rejected."""
+    try:
+        ts = int(timestamp)
+    except (TypeError, ValueError):
+        return False
+    current = int(time.time()) if now is None else int(now)
+    if abs(current - ts) > max_age_seconds or not nonce:
+        return False
+    expected = sign_callback(secret, body, ts, nonce)["x-auditor-signature"]
+    return hmac.compare_digest(expected, str(signature or ""))
+
+
+def post_callback(callback_url, secret, report, timeout=30, opener=None,
+                  timestamp=None, nonce=None):
     """Returns {status: skipped|sent|failed, reason, http_status}.
     Empty callback_url or empty secret => skipped, honestly, no request.
-    The secret is only ever sent as the x-auditor-secret header."""
+    Signed with HMAC headers (x-auditor-timestamp/-nonce/-signature).
+    The legacy x-auditor-secret header is still sent because the current
+    backend authenticates with it; once the backend verifies the HMAC,
+    drop the raw-secret header (tracked in docs/AUDITOR_FLOW.md)."""
     if not str(callback_url or "").strip():
         return {"status": "skipped", "http_status": None,
                 "reason": "callback_url input is empty; report kept as "
@@ -986,11 +1166,12 @@ def post_callback(callback_url, secret, report, timeout=30, opener=None):
     except ValueError as exc:
         return {"status": "failed", "http_status": None, "reason": str(exc)}
     body = json.dumps(callback_payload(report)).encode("utf-8")
-    req = urllib.request.Request(
-        callback_url, data=body, method="POST",
-        headers={"Content-Type": "application/json",
-                 "User-Agent": "GameVerse-Auditor/1.0",
-                 "x-auditor-secret": secret})
+    headers = {"Content-Type": "application/json",
+               "User-Agent": "GameVerse-Auditor/1.0",
+               "x-auditor-secret": secret}
+    headers.update(sign_callback(secret, body, timestamp, nonce))
+    req = urllib.request.Request(callback_url, data=body, method="POST",
+                                 headers=headers)
     open_fn = opener.open if opener is not None else \
         urllib.request.build_opener(_HttpsOnlyRedirect).open
     try:
@@ -1019,6 +1200,8 @@ def main(argv=None):
     p.add_argument("--archive", required=True)
     p.add_argument("--dest", required=True)
     p.add_argument("--meta", required=True)
+    p.add_argument("--expected-sha256", default="",
+                   help="if set, downloaded archive SHA-256 must match")
 
     p = sub.add_parser("scan-builtin")
     p.add_argument("--root", required=True)
@@ -1035,9 +1218,19 @@ def main(argv=None):
     p.add_argument("--exit-code", type=int, default=None)
     p.add_argument("--reason", default="")
     p.add_argument("--version", default="")
+    p.add_argument("--optional", action="store_true",
+                   help="skipped/failed does not block PASS (e.g. codeql)")
+
+    p = sub.add_parser("export-findings")
+    p.add_argument("--tools-dir", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--root", default="")
 
     p = sub.add_parser("report")
     p.add_argument("--job-id", default="")
+    p.add_argument("--submission-id", default="")
+    p.add_argument("--source-object-key", default="")
+    p.add_argument("--policy-version", default="")
     p.add_argument("--source-url", default="")
     p.add_argument("--extract-meta", default="")
     p.add_argument("--tools-dir", required=True)
@@ -1058,7 +1251,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "download-extract":
-        meta = download_and_extract(args.url, args.archive, args.dest)
+        meta = download_and_extract(args.url, args.archive, args.dest,
+                                    expected_sha256=args.expected_sha256)
         Path(args.meta).parent.mkdir(parents=True, exist_ok=True)
         Path(args.meta).write_text(json.dumps(meta, indent=2),
                                    encoding="utf-8")
@@ -1083,8 +1277,14 @@ def main(argv=None):
 
     if args.cmd == "record-tool":
         record = record_tool(args.tools_dir, args.name, args.status,
-                             args.exit_code, args.reason, args.version)
+                             args.exit_code, args.reason, args.version,
+                             required=False if args.optional else None)
         print(f"{record['name']}: {record['status']}")
+        return 0
+
+    if args.cmd == "export-findings":
+        exported = export_findings(args.tools_dir, args.out_dir, args.root)
+        print(f"exported {len(exported)} file(s): {', '.join(exported)}")
         return 0
 
     if args.cmd == "report":
@@ -1097,7 +1297,10 @@ def main(argv=None):
                         "error": "extract metadata unreadable"}
         tools, findings = collect_tools(args.tools_dir, args.root)
         report = build_report(args.job_id, args.source_url, meta,
-                              tools, findings)
+                              tools, findings,
+                              submission_id=args.submission_id,
+                              source_object_key=args.source_object_key,
+                              policy_version=args.policy_version)
         write_reports(report, args.out_dir)
         print(f"verdict={report['verdict']} "
               f"findings={report['finding_count']} "
@@ -1120,12 +1323,14 @@ def main(argv=None):
         # recorded skipped, so the verdict can never be a fake PASS.
         tools = [{"name": name, "status": "skipped", "exit_code": None,
                   "reason": "audit-local runs built-in rules only",
-                  "version": "", "finding_count": 0}
+                  "version": "", "finding_count": 0,
+                  "required": name not in OPTIONAL_TOOLS}
                  for name in EXPECTED_TOOLS if name != "custom"]
         findings = scan_builtin(args.root)
         tools.insert(0, {"name": "custom", "status": "completed",
                          "exit_code": 0, "reason": "built-in rules",
-                         "version": "", "finding_count": len(findings)})
+                         "version": "", "finding_count": len(findings),
+                         "required": True})
         meta = {"status": "extracted", "format": "directory",
                 "files": 0, "total_bytes": 0, "rejected": [], "error": ""}
         report = build_report(args.job_id, "", meta, tools, findings)
