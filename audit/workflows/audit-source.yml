@@ -1,0 +1,1164 @@
+# GameVerse source auditor — SEPARATE REPO workflow (split jobs).
+#
+# This file lives in the main repo at audit/workflows/audit-source.yml only
+# as source. Upload to mehedi42x/GameVerse-Auditor as
+# .github/workflows/audit-source.yml together with audit/scripts/
+# (audit-source.py, runtime-checks.py, sbom-license.py; optionally
+# run-audit.py + audit_lib.py and audit/yara/rules/gameverse.yar),
+# preserving those paths. Do NOT copy into the main repo's
+# .github/workflows/: it builds untrusted developer source, so it runs in
+# a repo whose only secret is AUDITOR_CALLBACK_SECRET (injected ONLY in
+# the trusted report-callback job, which never touches untrusted source)
+# and whose token is contents:read. See docs/AUDITOR_FLOW.md.
+#
+# Job graph: validate -> {malware-secret, dependency, static, build-wasm,
+# runtime, codeql(optional)} -> gate -> report-callback (trusted).
+# Scan jobs upload only per-tool status + parsed, secret-redacted
+# findings; raw scanner output never leaves its job.
+#
+# Action pins: major-version pins (checkout@v4, setup-python@v5,
+# upload/download-artifact@v4, codeql-action@v3). TODO: pin every action
+# to a full commit SHA and review on update (supply-chain hardening);
+# major tags are mutable. apt tool versions are recorded per job in
+# apt-versions-<job>.txt artifacts; gitleaks/osv/trivy are pinned
+# release binaries, checksum-verified (audit/config/tool-versions.yml).
+name: Audit Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      # New dispatch inputs (submission_id/audit_job_id/source_object_key/
+      # source_sha256/policy_version) + legacy source_url/job_id compat:
+      # effective job id = audit_job_id if set, else job_id (one required,
+      # checked in validate). Download still uses the signed source_url;
+      # source_object_key is the backend object identity echoed in the
+      # report/callback, and source_sha256, when set, must match the
+      # downloaded archive exactly or nothing is extracted.
+      submission_id:
+        description: "GameVerse submission id (echoed in report + callback)"
+        required: false
+        default: ""
+        type: string
+      audit_job_id:
+        description: "GameVerse audit job id (preferred; falls back to legacy job_id)"
+        required: false
+        default: ""
+        type: string
+      source_object_key:
+        description: "Backend storage object key of the source archive (echoed; download uses source_url)"
+        required: false
+        default: ""
+        type: string
+      source_sha256:
+        description: "Expected SHA-256 (64 hex) of the source archive; mismatch = nothing extracted"
+        required: false
+        default: ""
+        type: string
+      policy_version:
+        description: "Audit policy version dispatched by the backend (echoed in report + callback)"
+        required: false
+        default: ""
+        type: string
+      source_url:
+        description: "HTTPS (signed) URL of the developer source archive (.zip/.tar/.tar.gz, max 50 MB)"
+        required: true
+        type: string
+      job_id:
+        description: "Legacy audit job id (used when audit_job_id is empty)"
+        required: false
+        default: ""
+        type: string
+      callback_url:
+        description: "HTTPS URL to POST report.json to (empty = artifact only)"
+        required: false
+        default: ""
+        type: string
+      enable_codeql:
+        # CodeQL is DISABLED by default: its license terms restrict use
+        # (verify current CodeQL terms for this use before enabling;
+        # do not redistribute CodeQL binaries). Enabling is an explicit
+        # operator decision per run.
+        description: "Run optional CodeQL job (license terms apply; off by default)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-source-${{ inputs.audit_job_id || inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+
+      # Inputs via env:, never inline in run:; URL never echoed (may be
+      # signed). audit-source.py enforces https-only incl. redirects,
+      # 50 MB cap, rejects traversal/symlink/executable members wholesale.
+      - name: Download and safely extract source archive
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          SOURCE_SHA256: ${{ inputs.source_sha256 }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          AUDIT_JOB_ID: ${{ inputs.audit_job_id }}
+          LEGACY_JOB_ID: ${{ inputs.job_id }}
+          SOURCE_OBJECT_KEY: ${{ inputs.source_object_key }}
+          POLICY_VERSION: ${{ inputs.policy_version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/audit-work/validate"
+          if [ -z "$AUDIT_JOB_ID" ] && [ -z "$LEGACY_JOB_ID" ]; then
+            echo "::error::audit_job_id or legacy job_id is required"
+            exit 1
+          fi
+          echo "submission=$SUBMISSION_ID job=${AUDIT_JOB_ID:-$LEGACY_JOB_ID} object=$SOURCE_OBJECT_KEY policy=$POLICY_VERSION sha256_expected=${SOURCE_SHA256:-none}"
+          python3 "$AUDIT_SCRIPT" download-extract \
+            --url "$SOURCE_URL" \
+            --expected-sha256 "$SOURCE_SHA256" \
+            --archive "$RUNNER_TEMP/audit-work/source-archive" \
+            --dest "$SRC_DIR" \
+            --meta "$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          cat "$RUNNER_TEMP/audit-work/validate/extract-meta.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload extracted source tree (short retention)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src/
+          retention-days: 1
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Upload validate metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate/
+          retention-days: 7
+          if-no-files-found: error
+
+  malware-secret:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name gitleaks --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clamav --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name yara --status skipped --reason "archive rejected/failed in validate job"
+      - name: Install apt tools (clamav clamav-freshclam yara) and record versions
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam yara
+          # apt versions are runner-resolved, not pinned: record exactly
+          # what ran (audit/config/tool-versions.yml).
+          { python3 --version; dpkg-query -W -f='${Package}=${Version}\n' clamav clamav-freshclam yara 2>/dev/null || true; } \
+            > "$TOOLS_DIR/apt-versions-malware-secret.txt"
+          cat "$TOOLS_DIR/apt-versions-malware-secret.txt"
+
+      - name: Update ClamAV signatures
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: sudo freshclam --quiet
+      - name: Install gitleaks (pinned, checksum-verified)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITLEAKS_VERSION: "8.24.3"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -fsSL -o gitleaks.tar.gz "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o gitleaks_checksums.txt "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks_checksums.txt \
+            | sed "s|gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz|gitleaks.tar.gz|" \
+            | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+      - name: gitleaks
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v gitleaks >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name gitleaks --status skipped --reason "gitleaks not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 300 gitleaks detect --no-git --source "$SRC_DIR" --report-format json --report-path "$TOOLS_DIR/gitleaks.json" --redact > "$TOOLS_DIR/gitleaks.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; [ -f "$TOOLS_DIR/gitleaks.json" ] || echo '[]' > "$TOOLS_DIR/gitleaks.json"; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name gitleaks --status "$st" --exit-code "$rc" --reason "exit 1 = leaks found" --version "$(gitleaks version 2>/dev/null | head -1)"
+          exit 0
+      - name: clamav
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v clamscan >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clamav --status skipped --reason "clamav not installed (apt install failed)"
+            exit 0
+          fi
+          timeout 600 clamscan --recursive --infected --no-summary "$SRC_DIR" > "$TOOLS_DIR/clamav.txt" 2> "$TOOLS_DIR/clamav.log"
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clamav --status "$st" --exit-code "$rc" --reason "exit 1 = infected; exit 2 = error (check freshclam)" --version "$(clamscan --version 2>/dev/null | head -1)"
+          exit 0
+      - name: yara
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v yara >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name yara --status skipped --reason "yara not installed (apt install failed)"
+            exit 0
+          fi
+          if [ -f audit/yara/rules/gameverse.yar ]; then rules="$PWD/audit/yara/rules/gameverse.yar"; else rules="$TOOLS_DIR/fallback.yar"; python3 "$AUDIT_SCRIPT" write-yara-rules --out "$rules"; fi
+          timeout 300 yara --recursive --no-warnings "$rules" "$SRC_DIR" > "$TOOLS_DIR/yara.txt" 2> "$TOOLS_DIR/yara.log"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name yara --status "$st" --exit-code "$rc" --reason "heuristic matches only, not proof of malice" --version "$(yara --version 2>/dev/null | head -1)"
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload malware-secret tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-malware-secret
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  dependency:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name osv-scanner --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name trivy --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sbom-license --status skipped --reason "archive rejected/failed in validate job"
+
+      - name: Install osv-scanner (pinned, checksum-verified)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          OSV_VERSION: "2.2.3"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}"
+          curl -fsSL -o osv-scanner "${base}/osv-scanner_linux_amd64"
+          curl -fsSL -o osv_SHA256SUMS "${base}/osv-scanner_SHA256SUMS"
+          grep "osv-scanner_linux_amd64" osv_SHA256SUMS | sed "s|osv-scanner_linux_amd64|osv-scanner|" | sha256sum -c -
+          sudo install -m 0755 osv-scanner /usr/local/bin/osv-scanner
+      - name: Install trivy (pinned, checksum-verified)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          TRIVY_VERSION: "0.65.0"
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          curl -fsSL -o trivy.tar.gz "${base}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL -o trivy_checksums.txt "${base}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy_checksums.txt | sed "s|trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz|trivy.tar.gz|" | sha256sum -c -
+          tar -xzf trivy.tar.gz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+      - name: osv-scanner
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if ! command -v osv-scanner >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name osv-scanner --status skipped --reason "osv-scanner not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 300 osv-scanner scan source --recursive "$SRC_DIR" --format json > "$TOOLS_DIR/osv-scanner.json" 2> "$TOOLS_DIR/osv-scanner.log"
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; [ -s "$TOOLS_DIR/osv-scanner.json" ] || echo '{"results":[]}' > "$TOOLS_DIR/osv-scanner.json"; reason="exit 1 = vulnerabilities found";
+          elif [ "$rc" -eq 128 ]; then st=skipped; reason="no dependency manifests found (osv exit 128)";
+          else st=failed; reason="osv-scanner error"; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name osv-scanner --status "$st" --exit-code "$rc" --reason "$reason" --version "$(osv-scanner --version 2>/dev/null | head -1)"
+          exit 0
+      - name: trivy
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v trivy >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name trivy --status skipped --reason "trivy not installed (pinned download failed)"
+            exit 0
+          fi
+          timeout 600 trivy fs --scanners vuln,secret,misconfig --format json --output "$TOOLS_DIR/trivy.json" --exit-code 0 --no-progress --timeout 10m "$SRC_DIR" > "$TOOLS_DIR/trivy.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] && [ -f "$TOOLS_DIR/trivy.json" ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name trivy --status "$st" --exit-code "$rc" --version "$(trivy --version 2>/dev/null | head -1)"
+          exit 0
+      - name: SBOM + license inventory (stdlib)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set +e
+          if [ ! -f "$SCRIPTS_DIR/sbom-license.py" ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sbom-license --status skipped --reason "sbom-license.py not in auditor repo"
+            exit 0
+          fi
+          timeout 300 python3 "$SCRIPTS_DIR/sbom-license.py" --root "$SRC_DIR" --out "$TOOLS_DIR/sbom-license.json" --sbom-out "$TOOLS_DIR/sbom.cdx.json"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sbom-license --status "$st" --exit-code "$rc" --reason "manifest inventory only, not a resolved graph"
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload dependency tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-dependency
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  static:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name custom --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status skipped --reason "archive rejected/failed in validate job"
+      - name: Install apt tools (cppcheck clang-tidy) and record versions
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cppcheck clang-tidy
+          # apt versions are runner-resolved, not pinned: record exactly
+          # what ran (audit/config/tool-versions.yml).
+          { python3 --version; dpkg-query -W -f='${Package}=${Version}\n' cppcheck clang-tidy 2>/dev/null || true; } \
+            > "$TOOLS_DIR/apt-versions-static.txt"
+          cat "$TOOLS_DIR/apt-versions-static.txt"
+
+      - name: Custom scanner (run-audit.py if present, else built-in rules)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if [ -f audit/scripts/run-audit.py ] && [ -f audit/scripts/audit_lib.py ]; then
+            timeout 600 python3 audit/scripts/run-audit.py --root "$SRC_DIR" --mode standard --out "$TOOLS_DIR/custom-out" --no-db > "$TOOLS_DIR/custom.log" 2>&1
+            rc=$?
+            if [ -f "$TOOLS_DIR/custom-out/report.json" ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; }; then
+              cp "$TOOLS_DIR/custom-out/report.json" "$TOOLS_DIR/custom.json"
+              python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name custom --status completed --exit-code "$rc" --reason "run-audit.py (exit 1 = blocking findings, not tool failure)"
+            else
+              python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name custom --status failed --exit-code "$rc" --reason "run-audit.py produced no report.json"
+            fi
+          else
+            timeout 300 python3 "$AUDIT_SCRIPT" scan-builtin --root "$SRC_DIR" --out "$TOOLS_DIR/custom.json"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name custom --status "$st" --exit-code "$rc" --reason "built-in rules (run-audit.py not in auditor repo)"
+          fi
+          exit 0
+      - name: cppcheck
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v cppcheck >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status skipped --reason "cppcheck not installed (apt install failed)"
+            exit 0
+          fi
+          count=$(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' -o -name '*.hpp' -o -name '*.h' \) -type f | wc -l)
+          if [ "$count" -eq 0 ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status skipped --reason "no C/C++ sources"
+            exit 0
+          fi
+          timeout 600 cppcheck --enable=warning,performance,portability --std=c++20 --suppress=missingIncludeSystem --suppress=missingInclude --xml --xml-version=2 --output-file="$TOOLS_DIR/cppcheck.xml" "$SRC_DIR" > "$TOOLS_DIR/cppcheck.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] && [ -f "$TOOLS_DIR/cppcheck.xml" ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status "$st" --exit-code "$rc" --version "$(cppcheck --version 2>/dev/null | head -1)"
+          exit 0
+      - name: clang-tidy
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if ! command -v clang-tidy >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status skipped --reason "clang-tidy not installed (apt install failed)"
+            exit 0
+          fi
+          mapfile -t files < <(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) -type f | head -100)
+          if [ "${#files[@]}" -eq 0 ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status skipped --reason "no C/C++ sources"
+            exit 0
+          fi
+          timeout 600 clang-tidy --checks='bugprone-*,clang-analyzer-*,performance-*,portability-*' "${files[@]}" -- -std=c++20 > "$TOOLS_DIR/clang-tidy.txt" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status "$st" --exit-code "$rc" --reason "no compilation database; rc=1 may be compile errors" --version "$(clang-tidy --version 2>/dev/null | head -1)"
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload static tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-static
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  build-wasm:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status skipped --reason "archive rejected/failed in validate job"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name wasm-build --status skipped --optional --reason "archive rejected/failed in validate job"
+      - name: Install apt tools (cmake ninja-build build-essential) and record versions
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build build-essential
+          # apt versions are runner-resolved, not pinned: record exactly
+          # what ran (audit/config/tool-versions.yml).
+          { python3 --version; dpkg-query -W -f='${Package}=${Version}\n' cmake ninja-build build-essential 2>/dev/null || true; } \
+            > "$TOOLS_DIR/apt-versions-build-wasm.txt"
+          cat "$TOOLS_DIR/apt-versions-build-wasm.txt"
+
+      # Building runs untrusted CMake/compiler code on this ephemeral
+      # runner (separate repo, contents:read, no secrets in this job).
+      # Built binaries and tests are NEVER executed.
+      - name: Build C++ if CMakeLists.txt present (never run binaries/tests)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set +e
+          cmakelists=$(find "$SRC_DIR" -maxdepth 3 -name CMakeLists.txt -type f | head -1)
+          if [ -z "$cmakelists" ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status skipped --reason "no CMakeLists.txt found"
+            exit 0
+          fi
+          if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status skipped --reason "cmake/ninja not installed (apt install failed)"
+            exit 0
+          fi
+          src_root=$(dirname "$cmakelists")
+          timeout 300 cmake -S "$src_root" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release > "$TOOLS_DIR/build.log" 2>&1
+          rc=$?
+          if [ "$rc" -eq 0 ]; then timeout 900 cmake --build "$BUILD_DIR" -j 2 >> "$TOOLS_DIR/build.log" 2>&1; rc=$?; fi
+          if [ "$rc" -eq 0 ]; then st=completed; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status "$st" --exit-code "$rc" --reason "cmake+ninja configure/build only; binaries/tests not executed" --version "$(cmake --version 2>/dev/null | head -1)"
+          exit 0
+      - name: Wasm inspection (+ emcc syntax compile if available)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set +e
+          if [ ! -f "$SCRIPTS_DIR/runtime-checks.py" ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name wasm-build --status skipped --optional --reason "runtime-checks.py not in auditor repo"
+            exit 0
+          fi
+          timeout 300 python3 "$SCRIPTS_DIR/runtime-checks.py" wasm --root "$SRC_DIR" --out "$TOOLS_DIR/wasm-build.json"
+          rc=$?
+          # Optional tool: no wasm target is normal for native games.
+          if [ "$rc" -eq 0 ]; then st=completed; elif [ "$rc" -eq 2 ]; then st=skipped; else st=failed; fi
+          reason="static wasm magic/section/import inspection; never executed"
+          if command -v emcc >/dev/null; then reason="$reason; emcc present: $(emcc --version 2>/dev/null | head -1)"; else reason="$reason; emcc not installed, no wasm compile attempted"; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name wasm-build --status "$st" --optional --exit-code "$rc" --reason "$reason"
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload build-wasm tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-build-wasm
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  runtime:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sanitizer --status skipped --reason "archive rejected/failed in validate job"
+      - name: Install apt tools (clang g++) and record versions
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang g++
+          # apt versions are runner-resolved, not pinned: record exactly
+          # what ran (audit/config/tool-versions.yml).
+          { python3 --version; dpkg-query -W -f='${Package}=${Version}\n' clang g++ 2>/dev/null || true; } \
+            > "$TOOLS_DIR/apt-versions-runtime.txt"
+          cat "$TOOLS_DIR/apt-versions-runtime.txt"
+
+      # ASan/UBSan: untrusted TUs are syntax/sanitizer-COMPILED only
+      # (-fsyntax-only, never linked or run). The only binary executed is
+      # the auditor-owned harness embedded in runtime-checks.py, fed
+      # deterministic seeds, proving the sanitizer runtime works.
+      - name: Sanitizer compile + auditor harness
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set +e
+          if [ ! -f "$SCRIPTS_DIR/runtime-checks.py" ]; then
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sanitizer --status skipped --reason "runtime-checks.py not in auditor repo"
+            exit 0
+          fi
+          timeout 600 python3 "$SCRIPTS_DIR/runtime-checks.py" sanitizer --root "$SRC_DIR" --out "$TOOLS_DIR/sanitizer.json"
+          rc=$?
+          if [ "$rc" -eq 0 ]; then st=completed; elif [ "$rc" -eq 2 ]; then st=skipped; else st=failed; fi
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sanitizer --status "$st" --exit-code "$rc" --reason "ASan/UBSan syntax compile of untrusted TUs + auditor-owned harness run; untrusted binaries never executed" --version "$(clang++ --version 2>/dev/null | head -1)"
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload runtime tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-runtime
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  codeql:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    if: inputs.enable_codeql
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+      - name: Download extracted source + validate metadata
+        # continue-on-error: a rejected archive may upload no source
+        # artifact; the SRC_OK check below records tools skipped instead.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-source-tree
+          path: ${{ runner.temp }}/audit-work/src
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Check archive was extracted (else tools record skipped)
+        run: |
+          if python3 -c "import json,sys; sys.exit(0 if json.load(open('$RUNNER_TEMP/audit-work/validate/extract-meta.json')).get('status')=='extracted' else 1)"; then
+            echo "SRC_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "SRC_OK=false" >> "$GITHUB_ENV"
+            echo "::warning::archive rejected/failed in validate job; tools in this job record skipped"
+          fi
+      - name: Record skipped tools when archive was rejected
+        if: env.SRC_OK != 'true'
+        run: |
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name codeql --status skipped --optional --reason "archive rejected/failed in validate job"
+
+      # Optional, disabled by default (enable_codeql input). CodeQL
+      # license terms restrict use: operator must verify terms before
+      # enabling. SARIF is kept as a job artifact input only
+      # (upload: never); no security-events write permission is granted.
+      - name: Initialize CodeQL (C++)
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        uses: github/codeql-action/init@v3
+        with:
+          languages: cpp
+          build-mode: none
+          source-root: ${{ runner.temp }}/audit-work/src
+      - name: Analyze with CodeQL
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        uses: github/codeql-action/analyze@v3
+        with:
+          upload: never
+          output: ${{ runner.temp }}/audit-work/codeql-out
+      - name: Record CodeQL result
+        if: env.SRC_OK == 'true'
+        continue-on-error: true
+        run: |
+          set +e
+          sarif=$(find "$RUNNER_TEMP/audit-work/codeql-out" -name '*.sarif' -type f 2>/dev/null | head -1)
+          if [ -n "$sarif" ]; then
+            cp "$sarif" "$TOOLS_DIR/codeql.sarif"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name codeql --status completed --optional --reason "CodeQL cpp build-mode none; SARIF parsed by gate"
+          else
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name codeql --status failed --optional --reason "CodeQL produced no SARIF (init/analyze failed; see job log)"
+          fi
+          exit 0
+      # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
+      # secret values): export status + parsed redacted findings only.
+      - name: Export redacted findings
+        if: always()
+        run: |
+          python3 "$AUDIT_SCRIPT" export-findings --tools-dir "$TOOLS_DIR" \
+            --out-dir "$EXPORT_DIR" --root "$SRC_DIR"
+      - name: Upload codeql tool results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tools-codeql
+          path: ${{ runner.temp }}/audit-work/export/
+          retention-days: 7
+          if-no-files-found: warn
+
+  gate:
+    needs: [validate, malware-secret, dependency, static, build-wasm, runtime, codeql]
+    if: always() && needs.validate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+
+      - name: Download validate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-validate
+          path: ${{ runner.temp }}/audit-work/validate
+      - name: Download all tool results (status + redacted findings)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tools-*
+          path: ${{ runner.temp }}/audit-work/tools
+          merge-multiple: true
+      - name: Generate report.json / report.md / report.sarif (+ SBOM)
+        timeout-minutes: 5
+        env:
+          JOB_ID: ${{ inputs.audit_job_id || inputs.job_id }}
+          SUBMISSION_ID: ${{ inputs.submission_id }}
+          SOURCE_OBJECT_KEY: ${{ inputs.source_object_key }}
+          POLICY_VERSION: ${{ inputs.policy_version }}
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          ls -la "$TOOLS_DIR" || true
+          python3 "$AUDIT_SCRIPT" report --job-id "$JOB_ID" \
+            --submission-id "$SUBMISSION_ID" \
+            --source-object-key "$SOURCE_OBJECT_KEY" \
+            --policy-version "$POLICY_VERSION" \
+            --source-url "$SOURCE_URL" --extract-meta "$EXTRACT_META" \
+            --tools-dir "$TOOLS_DIR" --root "$SRC_DIR" \
+            --out-dir "$REPORT_DIR"
+          if [ -f "$TOOLS_DIR/sbom.cdx.json" ]; then cp "$TOOLS_DIR/sbom.cdx.json" "$REPORT_DIR/sbom.cdx.json"; fi
+          cat "$REPORT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
+          for f in "$TOOLS_DIR"/apt-versions-*.txt; do
+            [ -f "$f" ] || continue
+            { echo ""; echo "### $(basename "$f")"; echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            cp "$f" "$REPORT_DIR/"
+          done
+      - name: Upload audit report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-report
+          path: ${{ runner.temp }}/audit-work/report/
+          retention-days: 30
+          if-no-files-found: warn
+      # Gate enforcement AFTER artifact upload: FAIL verdict fails the
+      # workflow visibly; INCOMPLETE warns (skipped/failed required tool).
+      - name: Enforce gate verdict
+        run: |
+          verdict=$(python3 -c "import json; print(json.load(open('$REPORT_DIR/report.json'))['verdict'])")
+          echo "verdict=$verdict"
+          if [ "$verdict" = "FAIL" ]; then echo "::error::audit gate FAIL"; exit 1; fi
+          if [ "$verdict" = "INCOMPLETE" ]; then echo "::warning::audit INCOMPLETE (a required tool skipped/failed)"; fi
+
+  # Trusted job: checks out only the auditor repo, downloads only the
+  # report artifact, runs no untrusted code, and is the ONLY job that
+  # receives AUDITOR_CALLBACK_SECRET. Callback is HMAC-signed
+  # (x-auditor-timestamp/-nonce/-signature) by audit-source.py.
+  report-callback:
+    needs: gate
+    if: always() && needs.gate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout auditor repo (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locate audit scripts and prepare work dirs
+        run: |
+          if [ -f audit/scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/audit/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/audit/scripts" >> "$GITHUB_ENV"
+          elif [ -f scripts/audit-source.py ]; then
+            echo "AUDIT_SCRIPT=$PWD/scripts/audit-source.py" >> "$GITHUB_ENV"
+            echo "SCRIPTS_DIR=$PWD/scripts" >> "$GITHUB_ENV"
+          else
+            echo "::error::audit-source.py not found (expected audit/scripts/ or scripts/)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/audit-work/src" "$RUNNER_TEMP/audit-work/tools" \
+                   "$RUNNER_TEMP/audit-work/report" "$RUNNER_TEMP/audit-work/build" \
+                   "$RUNNER_TEMP/audit-work/export"
+          {
+            echo "SRC_DIR=$RUNNER_TEMP/audit-work/src"
+            echo "TOOLS_DIR=$RUNNER_TEMP/audit-work/tools"
+            echo "REPORT_DIR=$RUNNER_TEMP/audit-work/report"
+            echo "BUILD_DIR=$RUNNER_TEMP/audit-work/build"
+            echo "EXPORT_DIR=$RUNNER_TEMP/audit-work/export"
+            echo "EXTRACT_META=$RUNNER_TEMP/audit-work/validate/extract-meta.json"
+          } >> "$GITHUB_ENV"
+          python3 --version
+
+      - name: Download audit report artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: audit-report
+          path: ${{ runner.temp }}/audit-work/report
+      - name: POST report to callback_url (HMAC-signed)
+        timeout-minutes: 5
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          AUDITOR_CALLBACK_SECRET: ${{ secrets.AUDITOR_CALLBACK_SECRET }}
+        run: |
+          if [ ! -f "$REPORT_DIR/report.json" ]; then
+            echo "::error::report.json missing; cannot POST callback"
+            exit 1
+          fi
+          python3 "$AUDIT_SCRIPT" callback \
+            --report "$REPORT_DIR/report.json" \
+            --callback-url "$CALLBACK_URL" \
+            --status-out "$REPORT_DIR/callback-status.json"
+      - name: Upload callback status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-callback-status
+          path: ${{ runner.temp }}/audit-work/report/callback-status.json
+          retention-days: 30
+          if-no-files-found: warn

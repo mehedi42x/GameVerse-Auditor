@@ -1,0 +1,15 @@
+{
+  "cases": [
+    {"name": "clean", "members": ["game/main.cpp", "game/readme.md"],
+     "expected": "extracted"},
+    {"name": "traversal", "members": ["ok.cpp", "../evil.cpp"],
+     "expected": "rejected"},
+    {"name": "absolute", "members": ["/abs.cpp"], "expected": "rejected"},
+    {"name": "symlink", "members": ["link.cpp"], "symlink": true,
+     "expected": "rejected"},
+    {"name": "executable-ext", "members": ["payload.exe", "run.sh"],
+     "expected": "rejected"},
+    {"name": "exec-bit", "members": ["tool"], "exec_bit": true,
+     "expected": "rejected"}
+  ]
+}

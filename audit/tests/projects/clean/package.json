@@ -1,0 +1,2 @@
+{"name": "clean-fixture", "version": "1.0.0", "license": "MIT",
+ "dependencies": {"left-pad-fixture": "1.0.0"}}
