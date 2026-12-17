@@ -10,8 +10,9 @@ jobs:
       - run: |
           unzip -o archive.zip
           rm archive.zip .github/workflows/extract.yml
+          git checkout -- .github/workflows
           git config user.name github-actions
           git config user.email github-actions@github.com
           git add -A
-          git commit -m "v0.1.0" || true
+          git commit -m "Extract GameVerse Auditor v0.1.0" || true
           git push
