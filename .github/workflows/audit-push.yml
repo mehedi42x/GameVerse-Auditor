@@ -33,29 +33,31 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with: { repository: mehedi42x/GameVerse-Android, path: target }
       - name: Install analyzers
         run: sudo apt-get update && sudo apt-get install -y clang-tidy cppcheck clang-tools ninja-build
       - name: Compilation database (real CMake build)
         run: |
-          cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-          cmake --build native/build -j
-          test -f native/build/compile_commands.json
+          cmake -S target/native -B target/native/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build target/native/build -j
+          test -f target/native/build/compile_commands.json
       - name: Cppcheck (error gate)
-        run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++20 --project=native/build/compile_commands.json
+        run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++20 --project=target/native/build/compile_commands.json
       - name: Clang-Tidy
-        run: clang-tidy -p native/build native/engine/src/engine.cpp
+        run: clang-tidy -p target/native/build target/native/engine/src/engine.cpp
       - name: Native tests
-        run: ctest --test-dir native/build --output-on-failure
+        run: ctest --test-dir target/native/build --output-on-failure
   dependencies:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with: { repository: mehedi42x/GameVerse-Backend, path: target }
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm install
+        with: { node-version: 22, cache: npm, cache-dependency-path: target/package-lock.json }
+      - run: npm --prefix target install
       - name: npm audit (high+ gate)
-        run: npm audit --audit-level=high
+        run: npm --prefix target audit --audit-level=high
       - name: SBOM
         run: python3 audit/scripts/generate-sbom.py . > sbom.cdx.json
       - uses: actions/upload-artifact@v4

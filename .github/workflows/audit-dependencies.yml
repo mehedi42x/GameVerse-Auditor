@@ -16,11 +16,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with: { repository: mehedi42x/GameVerse-Backend, path: target }
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm install
+        with: { node-version: 22, cache: npm, cache-dependency-path: target/package-lock.json }
+      - run: npm --prefix target install
       - name: npm audit (high+ gate)
-        run: npm audit --audit-level=high
+        run: npm --prefix target audit --audit-level=high
       - name: SBOM
         run: python3 audit/scripts/generate-sbom.py . > sbom.cdx.json
       - uses: actions/upload-artifact@v4
