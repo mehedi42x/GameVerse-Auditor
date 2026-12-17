@@ -18,11 +18,13 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: mehedi42x/GameVerse-Backend, path: target }
       - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm, cache-dependency-path: target/package-lock.json }
+        with: { node-version: 22 }
       - run: npm --prefix target install
       - name: npm audit (high+ gate)
         run: npm --prefix target audit --audit-level=high
+      - uses: actions/checkout@v4
+        with: { path: auditor }
       - name: SBOM
-        run: python3 audit/scripts/generate-sbom.py . > sbom.cdx.json
+        run: python3 auditor/audit/scripts/generate-sbom.py target > sbom.cdx.json
       - uses: actions/upload-artifact@v4
         with: { name: sbom, path: sbom.cdx.json, retention-days: 90 }
