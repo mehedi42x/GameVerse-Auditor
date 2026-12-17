@@ -1,11 +1,11 @@
 # Central GameVerse auditor configuration (validated by validate-config.py)
 version: 1
 project: GameVerse
-repository: mehedi42x/Gameverse
+repository: mehedi42x/GameVerse-Android
 cpp_standard: c++20
 build_system: cmake
 cmake_source_dir: native
-compilation_database: native/build/compile_commands.json
+compilation_database: target/native/build/compile_commands.json
 database_path: audit/reports/audit.db
 report_dir: audit/reports/latest
 baseline: audit/baselines/baseline-manifest.json
