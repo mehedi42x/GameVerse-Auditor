@@ -52,7 +52,7 @@ jobs:
           cmake --build target/native/build -j
           test -f target/native/build/compile_commands.json
       - name: Cppcheck (error gate)
-        run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++20 --suppress=missingIncludeSystem --suppress=missingInclude --suppress=unusedFunction --inline-suppr --project=target/native/build/compile_commands.json
+        run: cppcheck --enable=warning,performance,portability --error-exitcode=1 --std=c++20 --suppress=missingIncludeSystem --suppress=missingInclude --suppress=unusedFunction --suppress=normalCheckLevelMaxBranches --inline-suppr --project=target/native/build/compile_commands.json
       - name: Clang-Tidy
         run: clang-tidy -p target/native/build target/native/engine/src/engine.cpp
       - name: Native tests
