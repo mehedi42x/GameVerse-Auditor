@@ -261,9 +261,9 @@ jobs:
           # exits 2 (failed) with no database. Use an explicit runner-local
           # datadir + config, retry once, and verify a DB actually landed.
           mkdir -p "$RUNNER_TEMP/clamav-db"
-          printf 'DatabaseDirectory %s\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\n' \
+          printf 'DatabaseDirectory %s\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\nDatabaseOwner root\n' \
             "$RUNNER_TEMP/clamav-db" > "$RUNNER_TEMP/freshclam.conf"
-          sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
+          chmod 755 "$RUNNER_TEMP"; chmod 644 "$RUNNER_TEMP/freshclam.conf"; sudo chown -R clamav:clamav "$RUNNER_TEMP/clamav-db"; sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
             || sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/clamav-db"; ls -l "$RUNNER_TEMP/clamav-db"
           ls "$RUNNER_TEMP/clamav-db"/*.cvd "$RUNNER_TEMP/clamav-db"/*.cld >/dev/null
