@@ -130,7 +130,13 @@ def verdict_for(findings, tools, extract_status="extracted"):
         return "FAIL"
     if any(SEV_INT[f["severity"]] >= SEV_INT["high"] for f in findings):
         return "FAIL"
+    # Not-applicable skips (scene-only game: nothing for that tool to
+    # check) do not block PASS; install/run failures still do.
+    na = ("no c/c++ sources", "no cmakelists", "no dependency manifests",
+          "no .wasm files")
     if any(t.get("status") != "completed" and t.get("required", True)
+           and not (t.get("status") == "skipped" and any(
+               s in str(t.get("reason", "")).lower() for s in na))
            for t in tools):
         return "INCOMPLETE"
     return "PASS"
@@ -1102,6 +1108,12 @@ def write_reports(report, out_dir):
 def callback_payload(report):
     """Exactly what is POSTed. Findings are already secret-redacted."""
     return {
+        # Backend normalizeAuditCallback requires status; omitting it
+        # 400'd every callback. Verdict carries PASS/FAIL/INCOMPLETE.
+        "status": "completed",
+        "summary": (f"Verdict {report.get('verdict', 'INCOMPLETE')}: "
+                    f"{report.get('finding_count', 0)} finding(s)"),
+        "report_markdown": to_markdown(report),
         "job_id": report.get("job_id", ""),
         "audit_job_id": report.get("audit_job_id", report.get("job_id", "")),
         "submission_id": report.get("submission_id", ""),

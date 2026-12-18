@@ -437,11 +437,11 @@ jobs:
             exit 0
           fi
           timeout 300 osv-scanner scan source --recursive "$SRC_DIR" --format json > "$TOOLS_DIR/osv-scanner.json" 2> "$TOOLS_DIR/osv-scanner.log"
-          rc=$?
+          rc=$?; opt=""
           if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; [ -s "$TOOLS_DIR/osv-scanner.json" ] || echo '{"results":[]}' > "$TOOLS_DIR/osv-scanner.json"; reason="exit 1 = vulnerabilities found";
-          elif [ "$rc" -eq 128 ]; then st=skipped; reason="no dependency manifests found (osv exit 128)";
+          elif [ "$rc" -eq 128 ]; then st=skipped; reason="no dependency manifests found (osv exit 128)"; opt=--optional;
           else st=failed; reason="osv-scanner error"; fi
-          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name osv-scanner --status "$st" --exit-code "$rc" --reason "$reason" --version "$(osv-scanner --version 2>/dev/null | head -1)"
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name osv-scanner --status "$st" $opt --exit-code "$rc" --reason "$reason" --version "$(osv-scanner --version 2>/dev/null | head -1)"
           exit 0
       - name: trivy
         if: env.SRC_OK == 'true'
@@ -600,7 +600,7 @@ jobs:
           fi
           count=$(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' -o -name '*.hpp' -o -name '*.h' \) -type f | wc -l)
           if [ "$count" -eq 0 ]; then
-            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status skipped --reason "no C/C++ sources"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name cppcheck --status skipped --optional --reason "no C/C++ sources"
             exit 0
           fi
           timeout 600 cppcheck --enable=warning,performance,portability --std=c++20 --suppress=missingIncludeSystem --suppress=missingInclude --xml --xml-version=2 --output-file="$TOOLS_DIR/cppcheck.xml" "$SRC_DIR" > "$TOOLS_DIR/cppcheck.log" 2>&1
@@ -620,10 +620,10 @@ jobs:
           fi
           mapfile -t files < <(find "$SRC_DIR" \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) -type f | head -100)
           if [ "${#files[@]}" -eq 0 ]; then
-            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status skipped --reason "no C/C++ sources"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status skipped --optional --reason "no C/C++ sources"
             exit 0
           fi
-          timeout 600 clang-tidy --checks='bugprone-*,clang-analyzer-*,performance-*,portability-*' "${files[@]}" -- -std=c++20 > "$TOOLS_DIR/clang-tidy.txt" 2>&1
+          timeout 600 clang-tidy -extra-arg=-I"$SCRIPTS_DIR/../include" --checks='bugprone-*,clang-analyzer-*,performance-*,portability-*' "${files[@]}" -- -std=c++20 > "$TOOLS_DIR/clang-tidy.txt" 2>&1
           rc=$?
           if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
           python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clang-tidy --status "$st" --exit-code "$rc" --reason "no compilation database; rc=1 may be compile errors" --version "$(clang-tidy --version 2>/dev/null | head -1)"
@@ -731,7 +731,7 @@ jobs:
           set +e
           cmakelists=$(find "$SRC_DIR" -maxdepth 3 -name CMakeLists.txt -type f | head -1)
           if [ -z "$cmakelists" ]; then
-            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status skipped --reason "no CMakeLists.txt found"
+            python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name build --status skipped --optional --reason "no CMakeLists.txt found"
             exit 0
           fi
           if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
@@ -871,7 +871,8 @@ jobs:
           timeout 600 python3 "$SCRIPTS_DIR/runtime-checks.py" sanitizer --root "$SRC_DIR" --out "$TOOLS_DIR/sanitizer.json"
           rc=$?
           if [ "$rc" -eq 0 ]; then st=completed; elif [ "$rc" -eq 2 ]; then st=skipped; else st=failed; fi
-          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sanitizer --status "$st" --exit-code "$rc" --reason "ASan/UBSan syntax compile of untrusted TUs + auditor-owned harness run; untrusted binaries never executed" --version "$(clang++ --version 2>/dev/null | head -1)"
+          opt=""; grep -q "no C/C++ sources" "$TOOLS_DIR/sanitizer.json" 2>/dev/null && opt=--optional
+          python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name sanitizer --status "$st" $opt --exit-code "$rc" --reason "ASan/UBSan syntax compile of untrusted TUs + auditor-owned harness run; untrusted binaries never executed" --version "$(clang++ --version 2>/dev/null | head -1)"
           exit 0
       # Raw tool output never leaves the job (gitleaks/trivy JSON can hold
       # secret values): export status + parsed redacted findings only.

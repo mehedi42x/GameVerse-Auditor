@@ -116,7 +116,11 @@ def sanitizer_compile(root, compiler=None, timeout=COMPILE_TIMEOUT):
     findings, failures = [], 0
     for src in sources:
         rel = str(src.relative_to(root)).replace(os.sep, "/")
+        # gv/sdk.hpp is platform-provided (audit/include), not in the
+        # developer archive; without -I every SDK game fails to compile.
+        inc = Path(__file__).resolve().parent.parent / "include"
         cmd = [compiler, "-std=c++20", "-fsyntax-only",
+               *([f"-I{inc}"] if inc.is_dir() else []),
                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                "-Wall", "-Wextra", str(src)]
         try:

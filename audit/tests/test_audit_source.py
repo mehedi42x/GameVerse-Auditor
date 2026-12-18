@@ -280,6 +280,21 @@ class TestReportAndVerdict(unittest.TestCase):
         self.assertEqual(A.verdict_for([], self._tools(), "rejected"), "FAIL")
         medium = [A.make_finding("t", "R", "x", "medium", "security", "a.cpp")]
         self.assertEqual(A.verdict_for(medium, self._tools()), "PASS")
+    def test_scene_only_na_skips_pass_but_install_fail_incomplete(self):
+        tools = [{"name": "custom", "status": "completed", "required": True},
+                 {"name": "cppcheck", "status": "skipped", "required": True,
+                  "reason": "no C/C++ sources"},
+                 {"name": "build", "status": "skipped", "required": False,
+                  "reason": "no CMakeLists.txt found"}]
+        self.assertEqual(A.verdict_for([], tools), "PASS")
+        tools[1]["reason"] = "cppcheck not installed (apt install failed)"
+        self.assertEqual(A.verdict_for([], tools), "INCOMPLETE")
+        rep = A.build_report("j", "", {"status": "extracted", "rejected": []},
+                             tools[:1], [])
+        payload = A.callback_payload(rep)
+        self.assertEqual(payload["status"], "completed")
+        self.assertIn("Verdict PASS", payload["summary"])
+        self.assertIn("Verdict: **PASS**", payload["report_markdown"])
 
     def test_collect_tools_missing_status_is_skipped(self):
         with tempfile.TemporaryDirectory() as d:
