@@ -263,7 +263,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/clamav-db"
           printf 'DatabaseDirectory %s\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\nDatabaseOwner root\n' \
             "$RUNNER_TEMP/clamav-db" > "$RUNNER_TEMP/freshclam.conf"
-          chmod 755 "$RUNNER_TEMP"; chmod 644 "$RUNNER_TEMP/freshclam.conf"; sudo chown -R clamav:clamav "$RUNNER_TEMP/clamav-db"; sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
+          chmod 755 "$RUNNER_TEMP"; sudo chown root:root "$RUNNER_TEMP/freshclam.conf"; chmod 644 "$RUNNER_TEMP/freshclam.conf"; sudo chown -R clamav:clamav "$RUNNER_TEMP/clamav-db"; sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
             || sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/clamav-db"; ls -l "$RUNNER_TEMP/clamav-db"
           ls "$RUNNER_TEMP/clamav-db"/*.cvd "$RUNNER_TEMP/clamav-db"/*.cld >/dev/null
