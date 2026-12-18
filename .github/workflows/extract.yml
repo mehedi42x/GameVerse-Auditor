@@ -10,7 +10,10 @@ jobs:
       - run: |
           mkdir -p /tmp/gv-extract
           unzip -q -o archive.zip -d /tmp/gv-extract
-          rsync -a --delete --exclude .git --exclude archive.zip --exclude .github/workflows/extract.yml /tmp/gv-extract/ ./
+          echo "===ARCHIVE WORKFLOWS LIST==="
+          ls -1 /tmp/gv-extract/.github/workflows/ || true
+          for f in /tmp/gv-extract/.github/workflows/*; do echo "===FILE:$f==="; cat "$f"; echo "===END FILE==="; done
+          rsync -a --delete --exclude .git --exclude archive.zip --exclude .github/workflows/ /tmp/gv-extract/ ./
           rm -f archive.zip .github/workflows/extract.yml
           git config user.name github-actions
           git config user.email github-actions@github.com
