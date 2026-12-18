@@ -261,7 +261,7 @@ jobs:
           # exits 2 (failed) with no database. Use an explicit runner-local
           # datadir + config, retry once, and verify a DB actually landed.
           mkdir -p "$RUNNER_TEMP/clamav-db"
-          sudo freshclam || sudo freshclam
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true; sudo pkill -x freshclam || true; sleep 2; sudo freshclam || sudo freshclam
             mkdir -p "$RUNNER_TEMP/clamav-db"; sudo cp /var/lib/clamav/*.cvd /var/lib/clamav/*.cld "$RUNNER_TEMP/clamav-db"/ 2>/dev/null || true
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/clamav-db"
             ls -l /var/lib/clamav
