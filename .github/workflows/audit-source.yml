@@ -263,9 +263,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/clamav-db"
           printf 'DatabaseDirectory %s\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\n' \
             "$RUNNER_TEMP/clamav-db" > "$RUNNER_TEMP/freshclam.conf"
-          freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
-            || freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db"
-          ls -l "$RUNNER_TEMP/clamav-db"
+          sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
+            || sudo freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/clamav-db"; ls -l "$RUNNER_TEMP/clamav-db"
           ls "$RUNNER_TEMP/clamav-db"/*.cvd "$RUNNER_TEMP/clamav-db"/*.cld >/dev/null
       - name: Install gitleaks (pinned, checksum-verified)
         if: env.SRC_OK == 'true'
