@@ -8,8 +8,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          unzip -o archive.zip
-          rm archive.zip .github/workflows/extract.yml
+          unzip -o auditor-fix.zip
+          rm auditor-fix.zip .github/workflows/extract.yml
           git config user.name github-actions
           git config user.email github-actions@github.com
           git add -A
