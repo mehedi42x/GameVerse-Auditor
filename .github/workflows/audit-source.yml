@@ -255,7 +255,18 @@ jobs:
         if: env.SRC_OK == 'true'
         continue-on-error: true
         timeout-minutes: 10
-        run: sudo freshclam --quiet
+        run: |
+          # apt ships no signature DB and the default freshclam config
+          # often cannot write /var/lib/clamav on the runner, so clamscan
+          # exits 2 (failed) with no database. Use an explicit runner-local
+          # datadir + config, retry once, and verify a DB actually landed.
+          mkdir -p "$RUNNER_TEMP/clamav-db"
+          printf 'DatabaseDirectory %s\nDatabaseMirror database.clamav.net\nDNSDatabaseInfo current.cvd.clamav.net\n' \
+            "$RUNNER_TEMP/clamav-db" > "$RUNNER_TEMP/freshclam.conf"
+          freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db" \
+            || freshclam --config-file="$RUNNER_TEMP/freshclam.conf" --datadir="$RUNNER_TEMP/clamav-db"
+          ls -l "$RUNNER_TEMP/clamav-db"
+          ls "$RUNNER_TEMP/clamav-db"/*.cvd "$RUNNER_TEMP/clamav-db"/*.cld >/dev/null
       - name: Install gitleaks (pinned, checksum-verified)
         if: env.SRC_OK == 'true'
         continue-on-error: true
@@ -297,7 +308,7 @@ jobs:
             python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clamav --status skipped --reason "clamav not installed (apt install failed)"
             exit 0
           fi
-          timeout 600 clamscan --recursive --infected --no-summary "$SRC_DIR" > "$TOOLS_DIR/clamav.txt" 2> "$TOOLS_DIR/clamav.log"
+          timeout 600 clamscan --database="$RUNNER_TEMP/clamav-db" --recursive --infected --no-summary "$SRC_DIR" > "$TOOLS_DIR/clamav.txt" 2> "$TOOLS_DIR/clamav.log"
           rc=$?
           if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then st=completed; else st=failed; fi
           python3 "$AUDIT_SCRIPT" record-tool --tools-dir "$TOOLS_DIR" --name clamav --status "$st" --exit-code "$rc" --reason "exit 1 = infected; exit 2 = error (check freshclam)" --version "$(clamscan --version 2>/dev/null | head -1)"
@@ -417,7 +428,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         env:
-          TRIVY_VERSION: "0.65.0"
+          TRIVY_VERSION: "0.77.0"
         run: |
           cd "$RUNNER_TEMP"
           base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
