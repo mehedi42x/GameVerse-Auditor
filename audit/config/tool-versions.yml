@@ -56,7 +56,7 @@ tools:
     checksum: verified-against-release-checksums-in-workflow
     update_review: pending
   - name: trivy
-    version: "0.65.0"
+    version: "0.77.0"
     source_repository: aquasecurity/trivy
     license: verify-current-license
     install_method: pinned-release-binary
